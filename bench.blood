@@ -1,0 +1,33 @@
+namespace xapi_blood
+
+test "encode 1000 rows" {
+    provide { Native, std.sys.Host } {
+        let d = Dataset { id: "employees" }
+        d.columns.push(Field { id: "id", kind: "INT" })
+        d.columns.push(Field { id: "name", kind: "STRING" })
+        d.columns.push(Field { id: "memo", kind: "STRING" })
+        for i in 0..1000 {
+            let r = Row { kind: "N" }
+            r.values.insert("id", val("$i"))
+            r.values.insert("name", val("한글 문자열과 English text in a longer field"))
+            r.values.insert("memo", val(if i%10 == 0 { "A&B <test> / \"quoted\"" } else { "plain" }))
+            d.rows.push(r)
+        }
+        let doc = Document {}
+        doc.datasets.push(d)
+        for p in ["nexacro-json-1.0", "nexacro-xml-4000", "nexacro-ssv", "nexacro-binary-5000"] {
+            let expected = encode(p, doc, false)?
+            assert decode(p, expected)?.datasets[0].rows.len() == 1000
+            let count = std.perf.heap_allocs()
+            let size = std.perf.heap_bytes()
+            let start = std.perf.now_ns()
+            let total: u64 = 0
+            for i in 0..10 { total += encode(p, doc, false)?.len() }
+            let us = (std.perf.now_ns()-start)/10000
+            let allocs = (std.perf.heap_allocs()-count)/10
+            let bytes = (std.perf.heap_bytes()-size)/10
+            assert total == expected.len()*10
+            std.sys.Stdio.eprintln("$p $us us $allocs allocations $bytes bytes")
+        }
+    }
+}

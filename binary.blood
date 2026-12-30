@@ -224,8 +224,9 @@ priv fn write_binary(doc: Document) -> Vec<u8> needs { Native } fails { Invalid 
         out.push_u16_be(0xfe01)
         out.push_u16_be(5000)
         put_block(mut out, h)?
+        let body = std.bytes.Bytes.new()
         for row in d.rows {
-            let body = std.bytes.Bytes.new()
+            body.clear()
             body.push_u16_be(match row.kind { "I" => 2, "U" => 4, "D" => 8, _ => 1 })
             put_values(mut body, d.columns, row.values)?
             if row.original is .Some(old) { put_values(mut body, d.columns, old)? }

@@ -49,3 +49,24 @@ test "integer narrowing distinguishes decimal and integral input" {
     assert integer("1.0e1000", true) == "0"
     assert integer("1.25e+4", true) == "12500"
 }
+
+test "fast paths preserve driver escapes and reject controls" {
+    let text = "서울🚀&<> \"'/\t"
+    assert escape(text, true)? == "서울🚀&amp;&lt;&gt;&#32;&quot;&apos;/&#9;"
+    assert (try escape("a\x01b", false)).is_err()
+    assert json_string("a/\x7f\u{9f}\u{a0}\u{2000}\u{20ff}\u{2100}🚀") == "\"a\\/\\u007F\\u009F\u{a0}\\u2000\\u20FF\u{2100}🚀\""
+}
+
+test "borrowed encoding agrees with normalization" {
+    provide { Native } {
+        for t in ["INT", "LONG", "STRING", "CHAR"] {
+            for s in ["", "0", "1", "-23", "001", "-0", "2147483648", "9223372036854775808", "1.2", "3,000", "한글"] {
+                let cell = val(s)
+                if unchanged(t, cell) { assert source(cell, t, false)?.text == cell.text }
+            }
+        }
+        let doc = Document {}
+        doc.parameters.push(Field { id: "blob", kind: "BLOB", cell: val("!") })
+        assert (try encode("nexacro-ssv", doc, false)).is_err()
+    }
+}

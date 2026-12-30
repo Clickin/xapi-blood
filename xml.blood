@@ -126,21 +126,27 @@ priv fn read_xml(data: [u8]) -> Document needs { Native } fails { Invalid } {
     doc
 }
 
+priv fn push_xml(mut out: str, s: str, xp: bool) fails { Invalid } {
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let n = s.byte(i)
+        if n > 62 { continue }
+        let entity = match n {
+            38 => "&amp;", 60 => "&lt;", 62 => "&gt;", 34 => "&quot;", 39 => "&apos;",
+            _ if xp && n <= 32 => "&#$n;",
+            _ if n < 32 && n != 9 && n != 10 && n != 13 => { fail Invalid {} },
+            _ => { continue }
+        }
+        out.push(s[start..i])
+        out.push(entity)
+        start = i+1
+    }
+    out.push(s[start..s.len()])
+}
+
 priv fn escape(s: str, xp: bool) -> str fails { Invalid } {
     let out = ""
-    for c in s.chars() {
-        let n = c.to_u64()
-        if xp && n <= 32 { out.push("&#$n;")
-            continue }
-        match n {
-            38 => out.push("&amp;"), 60 => out.push("&lt;"), 62 => out.push("&gt;"),
-            34 => out.push("&quot;"), 39 => out.push("&apos;"),
-            _ => {
-                if n < 32 && n != 9 && n != 10 && n != 13 { fail Invalid {} }
-                std.text.push_char(mut out, c)
-            }
-        }
-    }
+    push_xml(mut out, s, xp)?
     out
 }
 
@@ -159,12 +165,19 @@ priv fn xml_columns(mut out: str, cols: Vec<Field>, constant: bool, xp: bool) fa
     }
 }
 
-priv fn write_cols(mut out: str, cols: Vec<Field>, m: Map<str, Cell>, saved: bool, xp: bool) fails { Invalid } {
-    for c in cols {
-        let v = cell_at(m, c.id)
-        if v.text.is_none() && (saved || c.kind != "BOOLEAN") { continue }
-        if saved { out.push("\t") }
-        out.push("\t\t\t\t<Col id=\"${escape(c.id,xp)?}\">${escape(v.text ?? "0",xp)?}</Col>\n")
+priv fn write_cols(mut out: str, cols: Vec<Field>, tags: Vec<str>, m: Map<str, Cell>, saved: bool, xp: bool) fails { Invalid } {
+    for i in 0..cols.len() {
+        let c = cols[i]
+        let v = m.get_view(c.id)
+        if v is .Some(cell) && cell.text.is_some() {
+            if saved { out.push("\t") }
+            out.push(tags[i])
+            if cell.text is .Some(s) { push_xml(mut out, s, xp)? }
+        } else if !saved && c.kind == "BOOLEAN" {
+            out.push(tags[i])
+            out.push("0")
+        } else { continue }
+        out.push("</Col>\n")
     }
 }
 
@@ -189,15 +202,17 @@ priv fn write_xml(doc: Document, xp: bool) -> str fails { Invalid } {
         xml_columns(mut out, d.columns, false, xp)?
         if xp { xml_columns(mut out, d.constants, true, xp)? }
         out.push("\t\t</ColumnInfo>\n\t\t<Rows>\n")
+        let tags = Vec.with_capacity<str>(d.columns.len())
+        for c in d.columns { tags.push("\t\t\t\t<Col id=\"${escape(c.id,xp)?}\">") }
         for r in d.rows {
             let tag = match r.kind {
                 "I" => " type=\"insert\"", "D" => " type=\"delete\"", "U" => " type=\"update\"", _ => ""
             }
             out.push("\t\t\t<Row$tag>\n")
-            write_cols(mut out, d.columns, r.values, false, xp)?
+            write_cols(mut out, d.columns, tags, r.values, false, xp)?
             if r.original is .Some(old) {
                 out.push("\t\t\t\t<OrgRow>\n")
-                write_cols(mut out, d.columns, old, true, xp)?
+                write_cols(mut out, d.columns, tags, old, true, xp)?
                 out.push("\t\t\t\t</OrgRow>\n")
             }
             out.push("\t\t\t</Row>\n")

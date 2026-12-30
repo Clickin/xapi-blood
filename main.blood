@@ -38,8 +38,13 @@ priv fn parse(profile: str, data: [u8]) -> Document needs { Native } fails { Inv
 
 pub fn encode(profile: str, doc: Document, zlib: bool) -> Vec<u8> needs { Native } fails { Invalid } {
     if !profiles().contains(profile) { fail Invalid {} }
+    if ready(doc) { return write_document(profile, doc, zlib)? }
     let d = doc.clone()
     prepare(mut d)?
+    write_document(profile, d, zlib)?
+}
+
+priv fn write_document(profile: str, d: Document, zlib: bool) -> Vec<u8> needs { Native } fails { Invalid } {
     let xp = profile.starts_with("xplatform")
     let raw = if profile.contains("binary") { write_binary(d)? }
         else if profile.contains("json") { std.bytes.of_str(write_json(d)) }
@@ -67,18 +72,22 @@ priv fn handle(line: str) -> str needs { Native } fails { Invalid } {
     if !profiles().contains(profile) { return error_reply("unsupported-profile") }
     if op != "decode" && op != "encode" && op != "roundtrip" { return error_reply("unsupported-operation") }
     let doc = if op == "encode" {
-        let .Ok(d) = try from_value(get(req,"value")) else { return error_reply("invalid-value") }
+        let .Some(value) = req.get_view("value") else { return error_reply("invalid-value") }
+        let .Ok(d) = try from_value(value) else { return error_reply("invalid-value") }
         d
     } else {
         let .Some(data) = get(get(req,"input"),"data").as_str() else { fail Invalid {} }
         decode(profile, unbase(data)?)?
     }
-    let value = if op == "encode" { get(req,"value").encode() } else { canonical(doc, profile) }
-    let out = "{\"ok\":true,\"value\":$value"
+    let value = if op == "encode" && req.get_view("value") is .Some(v) { v.encode() } else { canonical(doc, profile) }
+    let out = "{\"ok\":true,\"value\":"
+    out.push(value)
     if op != "decode" {
         let z = get(get(req,"options"),"zlib").as_bool() ?? false
         let .Ok(raw) = try encode(profile, doc, z) else { return error_reply("invalid-value") }
-        out.push(",\"output\":{\"encoding\":\"base64\",\"data\":\"${b64(raw)}\"}")
+        out.push(",\"output\":{\"encoding\":\"base64\",\"data\":\"")
+        std.enc.push_base64(mut out, raw, raw.len(), .Standard)
+        out.push("\"}")
     }
     out.push("}")
     out
@@ -95,7 +104,8 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
                     let reply = if oversized { error_reply("malformed-input") }
                         else { handle(line.to_str() ?? "") ?? error_reply("malformed-input") }
                     oversized = false
-                    std.sys.Stdio.write_out("$reply\n")?
+                    reply.push("\n")
+                    std.sys.Stdio.write_out(reply)?
                     line.clear()
                 } else if line.len() < 33554432 { line.push_byte(b) }
                 else { oversized = true }

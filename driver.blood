@@ -25,7 +25,7 @@ priv fn source(c: Cell, t: str, constant: bool) -> Cell needs { Native } fails {
 
 priv fn read_values(row: std.json.Value, cols: Vec<Field>) -> Map<str, Cell> {
     let m = Map.new<str, Cell>()
-    let values = get(row,"values")
+    let .Some(values) = row.get_view("values") else { return m }
     for c in cols {
         if values.get_view(c.id) is .Some(v) { m.insert(c.id.clone(), read_cell(v)) }
     }
@@ -43,21 +43,21 @@ priv fn from_value(v: std.json.Value) -> Document fails { Invalid } {
     let doc = Document { version: get(get(v,"wire"),"version").as_str() ?? "1.0" }
     let mode = save(v, 2)?
     let budget: u64 = 2000000
-    for p in items(v,"parameters")? {
+    for p in items(v,"parameters")? ?? [] {
         let f = field(p)?
         f.cell = read_cell(p)
         doc.parameters.push(f)
     }
-    for ds in items(v,"datasets")? {
+    for ds in items(v,"datasets")? ?? [] {
         let d = Dataset { id: required(ds)?, alias: txt(get(ds,"wire"),"alias") }
-        for c in items(ds,"columns")? { d.columns.push(field(c)?) }
-        for c in items(ds,"constColumns")? {
+        for c in items(ds,"columns")? ?? [] { d.columns.push(field(c)?) }
+        for c in items(ds,"constColumns")? ?? [] {
             let f = field(c)?
             f.cell = read_cell(get(c,"value"))
             d.constants.push(f)
         }
         let how = save(ds, mode)?
-        for r in items(ds,"rows")? {
+        for r in items(ds,"rows")? ?? [] {
             let k = upper(get(r,"type").as_str() ?? "N")
             if !row_kind(k) { fail Invalid {} }
             if k == "O" { continue }
@@ -82,8 +82,8 @@ priv fn from_value(v: std.json.Value) -> Document fails { Invalid } {
 
 priv fn prepare_values(mut m: Map<str, Cell>, cols: Vec<Field>) needs { Native } fails { Invalid } {
     for c in cols {
-        if m.contains(c.id) {
-            let cell = source(cell_at(m, c.id), c.kind, false)?
+        if m.get_view(c.id) is .Some(v) && !unchanged(c.kind, v) {
+            let cell = source(v, c.kind, false)?
             m.insert(c.id.clone(), cell)
         }
     }
@@ -117,6 +117,11 @@ priv fn prepare_dataset(mut d: Dataset) needs { Native } fails { Invalid } {
 
 priv fn row_kind(k: str) -> bool { k == "N" || k == "I" || k == "D" || k == "U" || k == "O" }
 priv fn order_rows(mut d: Dataset) {
+    let seen_delete = false
+    for r in d.rows {
+        if r.kind == "D" { seen_delete = true }
+        else if seen_delete { break }
+    } else { return }
     let deleted = Vec.new<Row>()
     let rows = std.mem.replace(mut d.rows, [])
     for r in move rows {
@@ -151,4 +156,48 @@ priv fn finish(mut doc: Document) {
         }
         order_rows(mut ds)
     }
+}
+
+// Already formatted integers with fewer than 10 (19 for LONG) digits always fit.
+// Boundary lengths and non-canonical forms still use the driver's conversion.
+priv fn unchanged(t: str, v: Cell) -> bool {
+    if t == "STRING" || t == "CHAR" { return true }
+    let .Some(s) = v.text else { return true }
+    if s.is_empty() { return true }
+    let limit: u64 = match t {
+        "INT" | "UINT" | "SHORT" | "USHORT" => 10,
+        "LONG" | "ULONG" => 19,
+        _ => { return false }
+    }
+    let start: u64 = if s.starts_with("-") { 1 } else { 0 }
+    if start == s.len() || s.len()-start >= limit { return false }
+    if s.byte(start) == 48 { return s == "0" }
+    for i in start..s.len() {
+        if s.byte(i) < 48 || s.byte(i) > 57 { return false }
+    }
+    true
+}
+
+// Borrow documents that need neither conversion nor deleted-row reordering.
+priv fn ready(doc: Document) -> bool {
+    for p in doc.parameters {
+        if !known(p.kind) || !unchanged(p.kind, p.cell) { return false }
+    }
+    for d in doc.datasets {
+        for c in d.constants {
+            if !known(c.kind) || c.kind == "BOOLEAN" || c.kind == "BLOB" || c.kind == "FILE" { return false }
+        }
+        for c in d.columns { if !known(c.kind) { return false } }
+        let deleted = false
+        for r in d.rows {
+            if r.kind == "D" { deleted = true }
+            else if deleted || (r.kind != "N" && r.kind != "I") { return false }
+            if r.original.is_some() { return false }
+            for c in d.columns {
+                if c.kind == "STRING" || c.kind == "CHAR" { continue }
+                if r.values.get_view(c.id) is .Some(v) && !unchanged(c.kind, v) { return false }
+            }
+        }
+    }
+    true
 }

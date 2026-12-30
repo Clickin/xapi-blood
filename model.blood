@@ -25,12 +25,10 @@ pub struct Document {
 priv fn val(s: str) -> Cell { Cell { text: .Some(s.clone()) } }
 priv fn get(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
 priv fn txt(v: std.json.Value, key: str) -> str { get(v, key).as_str() ?? "" }
-priv fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> fails { Invalid } {
-    let a = get(v, key)
-    if !a.is_array() && v.get_view(key).is_some() { fail Invalid {} }
-    let result = Vec.new<std.json.Value>()
-    for i in 0..a.len() { result.push(a.at(i) ?? .Null) }
-    result
+priv fn items(v: std.json.Value, key: str) -> Option<[std.json.Value]> from { v } fails { Invalid } {
+    let .Some(a) = v.get_view(key) else { return .None }
+    let .List { items } = a else { fail Invalid {} }
+    .Some(items.view_of())
 }
 
 priv fn required(v: std.json.Value) -> str fails { Invalid } {
@@ -101,17 +99,28 @@ priv fn scalar(t: str, v: Cell) -> Cell {
 
 priv fn cell_at(m: Map<str, Cell>, id: str) -> Cell { m.get(id) ?? Cell { missing: true } }
 priv fn join(parts: Vec<str>) -> str { std.text.join(parts,",") }
-priv fn cell_json(v: Cell) -> str {
-    if v.missing { return "\"state\":\"missing\"" }
-    let .Some(s) = v.text else { return "\"state\":\"null\"" }
-    let state = if s.is_empty() { "empty" } else { "value" }
-    "\"state\":\"$state\",\"lexical\":${quote(s)}"
+priv fn push_cell(mut out: std.bytes.Bytes, v: Cell) {
+    if v.missing {
+        out.push_str("\"state\":\"missing\"")
+    } else if v.text is .Some(s) {
+        out.push_str(if s.is_empty() { "\"state\":\"empty\"," } else { "\"state\":\"value\"," })
+        out.push_str("\"lexical\":")
+        std.json.push_str(mut out, s)
+    } else { out.push_str("\"state\":\"null\"") }
 }
 
-priv fn values_json(m: Map<str, Cell>) -> str {
-    let parts = Vec.new<str>()
-    for k in m.keys_view() { parts.push("${quote(k)}:{${cell_json(cell_at(m,k))}}") }
-    "{${join(parts)}}"
+priv fn push_values(mut out: std.bytes.Bytes, m: Map<str, Cell>) {
+    out.push_str("{")
+    let keys = m.keys_view()
+    let cells = m.values_view()
+    for i in 0..keys.len() {
+        if i != 0 { out.push_str(",") }
+        std.json.push_str(mut out, keys[i])
+        out.push_str(":{")
+        push_cell(mut out, cells[i])
+        out.push_str("}")
+    }
+    out.push_str("}")
 }
 
 priv fn columns_json(cols: Vec<Field>, offset: u64, indexed: bool) -> str {
@@ -127,19 +136,36 @@ priv fn columns_json(cols: Vec<Field>, offset: u64, indexed: bool) -> str {
 pub fn canonical(doc: Document, profile: str) -> str {
     let xml = profile.contains("xml")
     let indexed = xml || profile.contains("binary")
-    let ps = Vec.new<str>()
-    for p in doc.parameters {
-        ps.push("{\"id\":${quote(p.id)},\"type\":${quote(p.kind)},${cell_json(p.cell)}}")
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"parameters\":[")
+    for i in 0..doc.parameters.len() {
+        let p = doc.parameters[i]
+        if i != 0 { out.push_str(",") }
+        out.push_str("{\"id\":${quote(p.id)},\"type\":${quote(p.kind)},")
+        push_cell(mut out, p.cell)
+        out.push_str("}")
     }
-    let datasets = Vec.new<str>()
-    for d in doc.datasets {
-        let rows = Vec.new<str>()
-        for r in d.rows {
-            let org = "null"
-            if r.original is .Some(m) { org = "{\"type\":\"O\",\"orgRow\":null,\"values\":${values_json(m)}}" }
-            rows.push("{\"type\":${quote(r.kind)},\"orgRow\":$org,\"values\":${values_json(r.values)}}")
+    out.push_str("],\"datasets\":[")
+    for i in 0..doc.datasets.len() {
+        let d = doc.datasets[i]
+        if i != 0 { out.push_str(",") }
+        out.push_str("{\"id\":${quote(d.id)},\"columns\":${columns_json(d.columns,0,indexed)},\"constColumns\":${columns_json(d.constants,d.columns.len(),indexed)},\"rows\":[")
+        for j in 0..d.rows.len() {
+            let r = d.rows[j]
+            if j != 0 { out.push_str(",") }
+            out.push_str("{\"type\":")
+            std.json.push_str(mut out, r.kind)
+            out.push_str(",\"orgRow\":")
+            if r.original is .Some(m) {
+                out.push_str("{\"type\":\"O\",\"orgRow\":null,\"values\":")
+                push_values(mut out, m)
+                out.push_str("}")
+            } else { out.push_str("null") }
+            out.push_str(",\"values\":")
+            push_values(mut out, r.values)
+            out.push_str("}")
         }
-        datasets.push("{\"id\":${quote(d.id)},\"columns\":${columns_json(d.columns,0,indexed)},\"constColumns\":${columns_json(d.constants,d.columns.len(),indexed)},\"rows\":[${join(rows)}]}")
+        out.push_str("]}")
     }
     let meta = ""
     if xml {
@@ -149,5 +175,6 @@ pub fn canonical(doc: Document, profile: str) -> str {
         meta = ",\"wire\":{\"root\":{$root}}"
     }
     if profile.contains("json") { meta = ",\"wire\":{\"version\":${quote(doc.version)}}" }
-    "{\"parameters\":[${join(ps)}],\"datasets\":[${join(datasets)}]$meta}"
+    out.push_str("]$meta}")
+    std.bytes.Bytes.into_str_lossy(move out)
 }

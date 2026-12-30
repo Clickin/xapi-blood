@@ -90,13 +90,13 @@ priv fn read_ssv(s: str, xp: bool) -> Document needs { Native } fails { Invalid 
     doc
 }
 
-priv fn token(s: str) -> str fails { Invalid } {
-    if s.contains(RS) || s.contains(US) { fail Invalid {} }
-    s.clone()
+priv fn token(s: str) -> view str from { s } fails { Invalid } {
+    if std.bytes.find_any2(s, 30, 31).is_some() { fail Invalid {} }
+    s
 }
 
 priv fn ssv_text(v: Cell, t: str, xp: bool) -> str fails { Invalid } {
-    if v.text is .Some(s) { return token(s)? }
+    if v.text is .Some(s) { return token(s)?.to_owned() }
     if t == "BOOLEAN" { "0" } else if xp { "" } else { "\x03" }
 }
 
@@ -104,7 +104,10 @@ priv fn ssv_row(mut out: str, cols: Vec<Field>, kind: str, m: Map<str, Cell>, xp
     out.push(kind)
     for c in cols {
         out.push(US)
-        out.push(ssv_text(cell_at(m, c.id), if kind == "O" { "STRING" } else { c.kind.clone() }, xp)?)
+        if m.get_view(c.id) is .Some(v) && v.text is .Some(s) {
+            out.push(token(s)?)
+        } else if kind != "O" && c.kind == "BOOLEAN" { out.push("0") }
+        else if !xp { out.push("\x03") }
     }
     out.push(RS)
 }
