@@ -1,0 +1,153 @@
+namespace xapi_blood
+
+@derive(Copy)
+pub struct Invalid {}
+pub struct Cell { text: Option<str> = .None, missing: bool = false }
+pub struct Field {
+    id: str, kind: str, size: str = "", prop: str = "", sum: str = "",
+    index: u64 = 0, cell: Cell = Cell {}
+}
+
+pub struct Row {
+    kind: str, values: Map<str, Cell> = Map.new<str, Cell>(),
+    original: Option<Map<str, Cell>> = .None
+}
+
+pub struct Dataset {
+    id: str, alias: str = "", columns: Vec<Field> = [], constants: Vec<Field> = [],
+    rows: Vec<Row> = []
+}
+
+pub struct Document {
+    parameters: Vec<Field> = [], datasets: Vec<Dataset> = [], version: str = "1.0"
+}
+
+priv fn val(s: str) -> Cell { Cell { text: .Some(s.clone()) } }
+priv fn get(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn txt(v: std.json.Value, key: str) -> str { get(v, key).as_str() ?? "" }
+priv fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> fails { Invalid } {
+    let a = get(v, key)
+    if !a.is_array() && v.get_view(key).is_some() { fail Invalid {} }
+    let result = Vec.new<std.json.Value>()
+    for i in 0..a.len() { result.push(a.at(i) ?? .Null) }
+    result
+}
+
+priv fn required(v: std.json.Value) -> str fails { Invalid } {
+    let id = txt(v,"id")
+    if id.is_empty() { fail Invalid {} }
+    id
+}
+
+priv fn quote(s: str) -> str { std.json.encode(s) }
+priv fn upper(s: str) -> str { std.text.ascii_upper_str(s) }
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+priv fn known(t: str) -> bool {
+    match t {
+        "STRING" | "CHAR" | "SHORT" | "USHORT" | "INT" | "UINT" | "LONG" | "ULONG" |
+        "FLOAT" | "DOUBLE" | "DECIMAL" | "BIGDECIMAL" | "BOOLEAN" | "DATE" | "TIME" |
+        "DATETIME" | "BLOB" | "FILE" | "NULL" | "UNDEFINED" => true,
+        _ => false
+    }
+}
+
+priv fn normalized(raw: str, fallback: str) -> str {
+    let t = upper(raw)
+    if t == "FLOAT" { return "DOUBLE" }
+    if t == "DECIMAL" || (!known(t) && t != "DATASET" && t != "INVALID") { return fallback.clone() }
+    t
+}
+
+priv fn wire(t: str) -> str {
+    match t {
+        "SHORT" | "USHORT" | "INT" | "UINT" | "BOOLEAN" => "int",
+        "LONG" | "ULONG" | "DECIMAL" | "BIGDECIMAL" => "bigdecimal",
+        "FLOAT" | "DOUBLE" => "float",
+        "FILE" | "BLOB" => "blob",
+        "CHAR" | "STRING" => "string",
+        _ => lower(t)
+    }
+}
+
+priv fn size(c: Field, ssv: bool) -> str {
+    if !c.size.is_empty() { return c.size.clone() }
+    match c.kind {
+        "SHORT" | "USHORT" => if ssv { "2" } else { "4" },
+        "INT" | "UINT" | "FLOAT" => "4",
+        "LONG" | "ULONG" | "DOUBLE" => "8",
+        "DECIMAL" | "BIGDECIMAL" => "16",
+        "BOOLEAN" => "2",
+        "DATE" => "6",
+        "TIME" => "9",
+        "DATETIME" => "17",
+        "BLOB" | "FILE" => "256",
+        "CHAR" if ssv => "1",
+        "STRING" => "32",
+        _ => if ssv { "0" } else { "32" }
+    }
+}
+
+priv fn scalar(t: str, v: Cell) -> Cell {
+    if t == "BOOLEAN" && (v.text ?? "").is_empty() { return val("0") }
+    let .Some(s) = v.text else { return Cell {} }
+    if !s.is_empty() { return v.clone() }
+    match t {
+        "STRING" | "CHAR" | "BLOB" | "FILE" => val(""),
+        "SHORT" | "USHORT" | "INT" | "UINT" | "LONG" | "ULONG" => val("0"),
+        "FLOAT" | "DOUBLE" => val("0.0"),
+        _ => Cell {}
+    }
+}
+
+priv fn cell_at(m: Map<str, Cell>, id: str) -> Cell { m.get(id) ?? Cell { missing: true } }
+priv fn join(parts: Vec<str>) -> str { std.text.join(parts,",") }
+priv fn cell_json(v: Cell) -> str {
+    if v.missing { return "\"state\":\"missing\"" }
+    let .Some(s) = v.text else { return "\"state\":\"null\"" }
+    let state = if s.is_empty() { "empty" } else { "value" }
+    "\"state\":\"$state\",\"lexical\":${quote(s)}"
+}
+
+priv fn values_json(m: Map<str, Cell>) -> str {
+    let parts = Vec.new<str>()
+    for k in m.keys_view() { parts.push("${quote(k)}:{${cell_json(cell_at(m,k))}}") }
+    "{${join(parts)}}"
+}
+
+priv fn columns_json(cols: Vec<Field>, offset: u64, indexed: bool) -> str {
+    let parts = Vec.new<str>()
+    for i in 0..cols.len() {
+        let c = cols[i]
+        let idx = if indexed { c.index } else { i + offset }
+        parts.push("{\"id\":${quote(c.id)},\"type\":${quote(c.kind)},\"index\":$idx}")
+    }
+    "[${join(parts)}]"
+}
+
+pub fn canonical(doc: Document, profile: str) -> str {
+    let xml = profile.contains("xml")
+    let indexed = xml || profile.contains("binary")
+    let ps = Vec.new<str>()
+    for p in doc.parameters {
+        ps.push("{\"id\":${quote(p.id)},\"type\":${quote(p.kind)},${cell_json(p.cell)}}")
+    }
+    let datasets = Vec.new<str>()
+    for d in doc.datasets {
+        let rows = Vec.new<str>()
+        for r in d.rows {
+            let org = "null"
+            if r.original is .Some(m) { org = "{\"type\":\"O\",\"orgRow\":null,\"values\":${values_json(m)}}" }
+            rows.push("{\"type\":${quote(r.kind)},\"orgRow\":$org,\"values\":${values_json(r.values)}}")
+        }
+        datasets.push("{\"id\":${quote(d.id)},\"columns\":${columns_json(d.columns,0,indexed)},\"constColumns\":${columns_json(d.constants,d.columns.len(),indexed)},\"rows\":[${join(rows)}]}")
+    }
+    let meta = ""
+    if xml {
+        let root = if profile.starts_with("xplatform") {
+            "\"namespace\":\"http://www.tobesoft.com/platform/Dataset\",\"ver\":\"5000\""
+        } else { "\"namespace\":\"http://www.nexacroplatform.com/platform/dataset\",\"version\":\"4000\"" }
+        meta = ",\"wire\":{\"root\":{$root}}"
+    }
+    if profile.contains("json") { meta = ",\"wire\":{\"version\":${quote(doc.version)}}" }
+    "{\"parameters\":[${join(ps)}],\"datasets\":[${join(datasets)}]$meta}"
+}

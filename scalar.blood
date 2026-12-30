@@ -1,0 +1,137 @@
+namespace xapi_blood
+
+pub extern service Native {
+    fn xml(data: [u8], mut dst: [u8]) -> u64 = "xb_xml"
+    fn zlib(data: [u8], mut dst: [u8], mode: i32) -> u64 = "xb_zlib"
+    fn epoch(y: i32, m: i32, d: i32) -> i64 = "xb_epoch"
+    fn calendar(s: i64, mut dst: [u8]) -> u64 = "xb_calendar"
+}
+
+priv fn b64(data: [u8]) -> str { std.enc.base64_str(data, .Standard) }
+priv fn unbase(s: str) -> Vec<u8> fails { Invalid } {
+    let .Ok(v) = try std.enc.base64_decode_vec(s, .Standard) else { fail Invalid {} }
+    v
+}
+
+priv fn num(s: str) -> i64 { std.num.parse_i64(s) ?? 0 }
+priv fn millis(s: str, t: str, normalized: bool) -> Option<i64> needs { Native } {
+    // A lenient date can carry into a fifth year digit before binary encoding.
+    let extended = normalized && ((t == "DATE" && s.len() == 9) || (t == "DATETIME" && s.len() == 18))
+    let full = if extended {
+        if t == "DATE" { "${s}000000000" } else { s.clone() }
+    } else { match s.len() {
+        6 => "19700101${s}000", 9 => "19700101$s", 8 => "${s}000000000",
+        14 => "${s}000", 17 => s.clone(), _ => { return .None }
+    } }
+    let fields = Vec.new<i32>()
+    let p: u64 = 0
+    let width = full.len()-13
+    for n in [width, 2, 2, 2, 2, 2, 3] {
+        let v: i32 = 0
+        for i in 0..n {
+            v = v*10 + full.byte(p).to_i32() - 48
+            p += 1
+        }
+        fields.push(v)
+    }
+    let time = fields[3].to_i64()*3600000 + fields[4].to_i64()*60000 + fields[5].to_i64()*1000 + fields[6].to_i64()
+    if t == "TIME" { return .Some((time % 86400000 + 86400000) % 86400000) }
+    let ms = Native.epoch(fields[0], fields[1], fields[2])*1000 + time
+    let clock = (ms % 86400000 + 86400000) % 86400000
+    .Some(if t == "DATE" { ms-clock } else { ms })
+}
+
+priv fn date_text(ms: i64, t: str) -> str needs { Native } {
+    let dst = Vec.filled<u8>(32, 0)
+    let frac = (ms % 1000 + 1000) % 1000
+    let n = Native.calendar(ms/1000 - (if ms < 0 && frac != 0 { 1 } else { 0 }), mut dst)
+    if n < 14 || n > 32 { return "" }
+    let s = std.text.from_utf8_slice(dst[0..n]) ?? ""
+    let suffix = "${1000+frac}"
+    if t == "DATE" { return s[0..n-6].clone() }
+    if t == "TIME" { return "${s[n-6..n]}${suffix[1..4]}" }
+    "${s}${suffix[1..4]}"
+}
+
+priv struct Decimal { sign: str, digits: str, scale: i64 }
+priv fn parse_decimal(s: str) -> Option<Decimal> {
+    let parts = lower(s).replace(",","").split("e")
+    if parts.is_empty() || parts.len() > 2 { return .None }
+    let exp: i64 = 0
+    if parts.len() == 2 {
+        let parsed: Option<i64> = try std.num.parse_i64(parts[1])
+        let .Some(n) = parsed else { return .None }
+        if n < -9007199254740991 || n > 9007199254740991 { return .None }
+        exp = n
+    }
+    let m = parts[0]
+    let sign = if m.starts_with("-") { "-" } else { "" }
+    let digits = ""
+    let scale: i64 = 0
+    let dot = false
+    let seen = false
+    for i in 0..m.len() {
+        let b = m.byte(i)
+        if i == 0 && (b == 45 || b == 43) { continue }
+        if b == 46 && !dot { dot = true
+            continue }
+        if b < 48 || b > 57 { return .None }
+        seen = true
+        if dot { scale += 1 }
+        if b != 48 || !digits.is_empty() { digits.push(m[i..i+1]) }
+    }
+    if !seen { return .None }
+    if digits.is_empty() { digits = "0"
+        sign = "" }
+    scale -= exp
+    .Some(Decimal { sign, digits, scale })
+}
+
+priv fn decimal(s: str) -> Cell {
+    let .Some(Decimal { sign, digits, scale }) = parse_decimal(s) else { return Cell {} }
+    let adj = digits.len().to_i64()-scale-1
+    if scale == 0 { return val("$sign$digits") }
+    if scale > 0 && adj >= -6 {
+        if adj < 0 {
+            let zeros = "00000"
+            return val("${sign}0.${zeros[0..(-adj-1).to_u64()]}$digits")
+        }
+        let pos = (adj+1).to_u64()
+        return val("$sign${digits[0..pos]}.${digits[pos..digits.len()]}")
+    }
+    let tail = if digits.len() > 1 { ".${digits[1..digits.len()]}" } else { "" }
+    let plus = if adj >= 0 { "+" } else { "" }
+    val("$sign${digits[0..1]}${tail}E$plus$adj")
+}
+
+priv fn boolean(s: str) -> bool {
+    match s {
+        "true" | "True" | "TRUE" | "yes" | "Yes" | "YES" | "y" | "Y" | "on" | "On" | "ON" | "1" => true,
+        _ => false
+    }
+}
+
+priv fn convert(s: str, t: str, writing: bool) -> Cell needs { Native } {
+    match t {
+        "BOOLEAN" => if writing { val(if boolean(s) { "1" } else { "0" }) } else { val("${boolean(s)}") },
+        "CHAR" if writing => val(s),
+        "CHAR" | "SHORT" | "USHORT" | "INT" | "UINT" | "LONG" | "ULONG" => {
+            val(integer(s, t == "LONG" || t == "ULONG"))
+        },
+        "DOUBLE" | "FLOAT" => val(number_text(std.num.parse_f64(s.trim().replace(",","")) ?? 0.0, writing && t == "FLOAT", false)),
+        "DECIMAL" if !writing => val(s),
+        "BIGDECIMAL" | "DECIMAL" => decimal(s),
+        "DATE" | "TIME" | "DATETIME" => {
+            let .Some(ms) = millis(s, t, false) else { return Cell {} }
+            val(date_text(ms, t))
+        },
+        "FILE" | "BLOB" => if (try unbase(s)).is_ok() { val(s) } else { Cell {} },
+        _ => val(s)
+    }
+}
+
+priv fn typed(c: Cell, t: str, blob_text: bool) -> Cell needs { Native } {
+    let .Some(s) = c.text else { return c.clone() }
+    if blob_text && (t == "BLOB" || t == "FILE") { return val(b64(s)) }
+    convert(s, t, false)
+}

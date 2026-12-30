@@ -1,0 +1,106 @@
+namespace xapi_blood
+
+priv const LIMIT: u64 = 10485760
+priv fn profiles() -> Vec<str> {
+    ["nexacro-xml-4000","xplatform-xml-5000","nexacro-json-1.0","nexacro-ssv",
+     "xplatform-ssv","nexacro-binary-5000","xplatform-binary-5000"]
+}
+
+priv fn compress(data: [u8]) -> Vec<u8> needs { Native } fails { Invalid } {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(0xffad)
+    let dst = Vec.filled<u8>(data.len()+data.len()/100+64, 0)
+    let n = Native.zlib(data, mut dst, 6)
+    if n == 0 { fail Invalid {} }
+    out.push_bytes(dst[0..n])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode(profile: str, data: [u8]) -> Document needs { Native } fails { Invalid } {
+    if !profiles().contains(profile) || data.len()>LIMIT { fail Invalid {} }
+    if data.len() >= 2 && data[0] == 255 && data[1] == 173 {
+        let buf = Vec.filled<u8>(LIMIT, 0)
+        let n = Native.zlib(data[2..data.len()], mut buf, -1)
+        if n == 0 { fail Invalid {} }
+        return parse(profile, buf[0..n])?
+    }
+    parse(profile, data)?
+}
+
+priv fn parse(profile: str, data: [u8]) -> Document needs { Native } fails { Invalid } {
+    let doc = if profile.contains("binary") { read_binary(data)? }
+        else if profile.contains("xml") { read_xml(data)? }
+        else if profile.contains("json") { read_json(data)? }
+        else { read_ssv(string_bytes(data)?, profile.starts_with("xplatform"))? }
+    finish(mut doc)
+    doc
+}
+
+pub fn encode(profile: str, doc: Document, zlib: bool) -> Vec<u8> needs { Native } fails { Invalid } {
+    if !profiles().contains(profile) { fail Invalid {} }
+    let d = doc.clone()
+    prepare(mut d)?
+    let xp = profile.starts_with("xplatform")
+    let raw = if profile.contains("binary") { write_binary(d)? }
+        else if profile.contains("json") { std.bytes.of_str(write_json(d)) }
+        else if profile.contains("xml") { std.bytes.of_str(write_xml(d, xp)?) }
+        else { std.bytes.of_str(write_ssv(d, xp)?) }
+    if raw.len()>LIMIT { fail Invalid {} }
+    if zlib { compress(raw)? } else { raw }
+}
+
+priv fn error_reply(kind: str) -> str {
+    "{\"ok\":false,\"error\":{\"class\":\"$kind\",\"path\":\"\",\"message\":\"$kind\"}}"
+}
+
+priv fn handle(line: str) -> str needs { Native } fails { Invalid } {
+    let .Ok(req) = try std.json.decode_value_bytes(line, 64) else { fail Invalid {} }
+    let op = txt(req,"operation")
+    if op == "capabilities" {
+        let ps = Vec.new<str>()
+        for p in profiles() {
+            ps.push("{\"name\":\"$p\",\"operations\":[\"decode\",\"encode\",\"roundtrip\"],\"options\":[\"zlib\"]}")
+        }
+        return "{\"protocolVersion\":\"1.0\",\"implementation\":\"xapi-blood\",\"profiles\":[${join(ps)}]}"
+    }
+    let profile = txt(req,"profile")
+    if !profiles().contains(profile) { return error_reply("unsupported-profile") }
+    if op != "decode" && op != "encode" && op != "roundtrip" { return error_reply("unsupported-operation") }
+    let doc = if op == "encode" {
+        let .Ok(d) = try from_value(get(req,"value")) else { return error_reply("invalid-value") }
+        d
+    } else {
+        let .Some(data) = get(get(req,"input"),"data").as_str() else { fail Invalid {} }
+        decode(profile, unbase(data)?)?
+    }
+    let value = if op == "encode" { get(req,"value").encode() } else { canonical(doc, profile) }
+    let out = "{\"ok\":true,\"value\":$value"
+    if op != "decode" {
+        let z = get(get(req,"options"),"zlib").as_bool() ?? false
+        let .Ok(raw) = try encode(profile, doc, z) else { return error_reply("invalid-value") }
+        out.push(",\"output\":{\"encoding\":\"base64\",\"data\":\"${b64(raw)}\"}")
+    }
+    out.push("}")
+    out
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Native } {
+        let line = std.bytes.Bytes.new()
+        let chunk = std.bytes.Bytes.new()
+        let oversized = false
+        while std.sys.Stdio.read_in(mut chunk)? > 0 {
+            for b in chunk.view_of() {
+                if b == 10 {
+                    let reply = if oversized { error_reply("malformed-input") }
+                        else { handle(line.to_str() ?? "") ?? error_reply("malformed-input") }
+                    oversized = false
+                    std.sys.Stdio.write_out("$reply\n")?
+                    line.clear()
+                } else if line.len() < 33554432 { line.push_byte(b) }
+                else { oversized = true }
+            }
+            chunk.clear()
+        }
+    }
+}

@@ -1,0 +1,51 @@
+namespace xapi_blood
+
+test "every profile transports UTF-8 through zlib" {
+    provide { Native } {
+        let doc = Document {}
+        doc.parameters.push(Field { id:"msg", kind:"STRING", cell: val("안녕 & <world>") })
+        for profile in profiles() {
+            let bytes = encode(profile, doc, true)?
+            assert bytes[0] == 255 && bytes[1] == 173
+            let decoded = decode(profile, bytes)?
+            assert decoded.parameters.len() == 1
+            assert decoded.parameters[0].cell.text == .Some("안녕 & <world>")
+        }
+    }
+}
+
+test "binary dates preserve a normalized five digit year" {
+    provide { Native } {
+        let doc = Document {}
+        doc.parameters.push(Field { id:"d", kind:"DATE", cell: val("abcdefgh") })
+        let profile = "nexacro-binary-5000"
+        let decoded = decode(profile, encode(profile, doc, false)?)?
+        assert decoded.parameters[0].cell.text == .Some("546120328000000000")
+    }
+}
+
+test "reject invalid blocks, DTDs and duplicate keys" {
+    provide { Native } {
+        assert (try decode("nexacro-binary-5000", [254u8, 16])).is_err()
+        assert (try decode("xplatform-xml-5000","<!DOCTYPE Root><Root/>")).is_err()
+        assert (try decode("nexacro-json-1.0", r#"{"x":1,"x":2}"#)).is_err()
+    }
+}
+
+test "SSV differentiates null, empty and missing columns" {
+    provide { Native } {
+        let s = "SSV${RS}Dataset:d${RS}_RowType_${US}a${US}b${US}c${RS}N${US}\x03${US}${RS}"
+        let d = decode("nexacro-ssv", s)?
+        let cells = d.datasets[0].rows[0].values
+        assert cell_at(cells,"a").text.is_none() && !cell_at(cells,"a").missing
+        assert cell_at(cells,"b").text == .Some("")
+        assert cell_at(cells,"c").missing
+    }
+}
+
+test "integer narrowing distinguishes decimal and integral input" {
+    assert integer("2147483648", false) == "0"
+    assert integer("2147483648.9", false) == "-2147483648"
+    assert integer("1.0e1000", true) == "0"
+    assert integer("1.25e+4", true) == "12500"
+}

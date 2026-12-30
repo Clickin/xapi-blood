@@ -1,0 +1,209 @@
+namespace xapi_blood
+
+priv struct Element {
+    name: str, attrs: Map<str, str> = Map.new<str, str>(), text: str = "", children: Vec<Element> = []
+}
+
+priv fn attr(e: Element, key: str) -> str { e.attrs.get(key) ?? "" }
+priv fn xml_id(e: Element) -> str fails { Invalid } {
+    let s = attr(e,"id")
+    if s.is_empty() { fail Invalid {} }
+    s
+}
+
+priv fn element(events: Vec<str>, mut i: u64, collect: bool) -> Element fails { Invalid } {
+    if i >= events.len() { fail Invalid {} }
+    let node = Element { name: events[i].clone() }
+    i += 1
+    while i+1<events.len() && !events[i].is_empty() {
+        node.attrs.insert(events[i].clone(), events[i+1].clone())
+        i += 2
+    }
+    i += 1
+    while i<events.len() {
+        if events[i] == "/" {
+            i += 1
+            return node
+        }
+        if events[i] == "#" && i+1<events.len() {
+            node.text.push(events[i+1])
+            i += 2
+        } else {
+            let flatten = collect || node.name == "Col" || node.name == "Parameter"
+            let child = element(events, mut i, flatten)?
+            if flatten { node.text.push(child.text) }
+            if node.name == "Rows" && child.name == "OrgRow" { fail Invalid {} }
+            node.children.push(child)
+        }
+    }
+    fail Invalid {}
+}
+
+priv fn xml_cells(e: Element, types: Map<str, str>, mut m: Map<str, Cell>) -> bool needs { Native } fails { Invalid } {
+    let any = false
+    for col in e.children {
+        if col.name != "Col" { continue }
+        let id = xml_id(col)?
+        let .Some(t) = types.lookup(id) else { fail Invalid {} }
+        let v = convert(col.text, t, false)
+        if v.text.is_some() { any = true }
+        m.insert(id, v)
+    }
+    any
+}
+
+priv fn xml_dataset(e: Element, mut budget: u64) -> Dataset needs { Native } fails { Invalid } {
+    let d = Dataset { id: xml_id(e)? }
+    let types = Map.new<str, str>()
+    let defaults = Map.new<str, Cell>()
+    let info = false
+    for group in e.children {
+        if group.name == "ColumnInfo" {
+            info = true
+            for col in group.children {
+                if col.name != "Column" && col.name != "ConstColumn" { continue }
+                let t = upper(attr(col,"type"))
+                let c = Field { id: xml_id(col)?, kind: normalized(t,"UNDEFINED"), size: attr(col,"size"), index: d.columns.len()+d.constants.len() }
+                let constant = col.name == "ConstColumn"
+                if constant {
+                    if col.attrs.contains("value") { c.cell = convert(attr(col,"value"), t, false) }
+                    else if t == "BLOB" { fail Invalid {} }
+                }
+                types.insert(c.id.clone(), t.clone())
+                defaults.insert(c.id.clone(), c.cell.clone())
+                if constant { d.constants.push(c) } else { d.columns.push(c) }
+            }
+        } else if group.name == "Rows" {
+            for row in group.children {
+                if row.name != "Row" { continue }
+                fill(mut budget, d)?
+                let k = match lower(row.attrs.get("type") ?? "normal") {
+                    "normal" | "n" => "N", "insert" | "i" => "I", "delete" | "d" => "D", "update" | "u" => "U",
+                    _ => { fail Invalid {} }
+                }
+                let r = Row { kind: k, values: defaults.clone() }
+                let _ = xml_cells(row, types, mut r.values)?
+                for org in row.children {
+                    if org.name == "Org_Row" { let _ = xml_cells(org, types, mut r.values)? }
+                    if org.name == "OrgRow" {
+                        fill(mut budget, d)?
+                        let old = defaults.clone()
+                        if xml_cells(org, types, mut old)? && r.kind == "U" { r.original = .Some(old) }
+                        else { r.original = .None }
+                    }
+                }
+                d.rows.push(r)
+            }
+        }
+    }
+    if !info && !d.rows.is_empty() { fail Invalid {} }
+    d
+}
+
+priv fn read_xml(data: [u8]) -> Document needs { Native } fails { Invalid } {
+    let dst = Vec.filled<u8>(data.len()*4+64, 0)
+    let n = Native.xml(data, mut dst)
+    if n == 0 { fail Invalid {} }
+    let .Ok(s) = try std.text.from_utf8_slice(dst[0..n]) else { fail Invalid {} }
+    let events = s.split("\x00")
+    let pos: u64 = 0
+    let root = element(events, mut pos, false)?
+    if root.name != "Root" { fail Invalid {} }
+    let doc = Document {}
+    let budget: u64 = 2000000
+    for e in root.children {
+        if e.name == "Parameters" {
+            for p in e.children {
+                if p.name != "Parameter" { continue }
+                let t = normalized(attr(p,"type"),"STRING")
+                doc.parameters.push(Field { id: xml_id(p)?, cell: typed(val(p.text), t, t == "BLOB"), kind: t })
+            }
+        } else if e.name == "Dataset" { doc.datasets.push(xml_dataset(e, mut budget)?) }
+        else if e.name == "Datasets" {
+            for d in e.children { if d.name == "Dataset" { doc.datasets.push(xml_dataset(d, mut budget)?) } }
+        }
+    }
+    doc
+}
+
+priv fn escape(s: str, xp: bool) -> str fails { Invalid } {
+    let out = ""
+    for c in s.chars() {
+        let n = c.to_u64()
+        if xp && n <= 32 { out.push("&#$n;")
+            continue }
+        match n {
+            38 => out.push("&amp;"), 60 => out.push("&lt;"), 62 => out.push("&gt;"),
+            34 => out.push("&quot;"), 39 => out.push("&apos;"),
+            _ => {
+                if n < 32 && n != 9 && n != 10 && n != 13 { fail Invalid {} }
+                std.text.push_char(mut out, c)
+            }
+        }
+    }
+    out
+}
+
+priv fn encryption(t: str) -> str { if t == "BLOB" { " encrypt=\"base64\"" } else { "" } }
+priv fn xml_columns(mut out: str, cols: Vec<Field>, constant: bool, xp: bool) fails { Invalid } {
+    let tag = if constant { "ConstColumn" } else { "Column" }
+    for c in cols {
+        out.push("\t\t\t<$tag id=\"${escape(c.id,xp)?}\" type=\"${wire(c.kind)}\" size=\"${escape(size(c,false),xp)?}\"")
+        if !constant { out.push(encryption(c.kind)) }
+        else if c.cell.text is .Some(v) {
+            out.push("${encryption(c.kind)} value=\"${escape(v,xp)?}\"")
+            if c.kind == "BLOB" { out.push("></ConstColumn>\n")
+                continue }
+        }
+        out.push("/>\n")
+    }
+}
+
+priv fn write_cols(mut out: str, cols: Vec<Field>, m: Map<str, Cell>, saved: bool, xp: bool) fails { Invalid } {
+    for c in cols {
+        let v = cell_at(m, c.id)
+        if v.text.is_none() && (saved || c.kind != "BOOLEAN") { continue }
+        if saved { out.push("\t") }
+        out.push("\t\t\t\t<Col id=\"${escape(c.id,xp)?}\">${escape(v.text ?? "0",xp)?}</Col>\n")
+    }
+}
+
+priv fn write_xml(doc: Document, xp: bool) -> str fails { Invalid } {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push(if xp { "<Root xmlns=\"http://www.tobesoft.com/platform/dataset\" ver=\"5000\">\n" }
+        else { "<Root xmlns=\"http://www.nexacroplatform.com/platform/dataset\">\n" })
+    if doc.parameters.is_empty() { out.push("\t<Parameters/>\n") }
+    else {
+        out.push("\t<Parameters>\n")
+        for p in doc.parameters {
+            out.push("\t\t<Parameter id=\"${escape(p.id,xp)?}\" type=\"${wire(p.kind)}\"")
+            if scalar(p.kind, p.cell).text is .Some(s) {
+                out.push("${encryption(p.kind)}>${escape(s,xp)?}</Parameter>\n")
+            } else { out.push("/>\n") }
+        }
+        out.push("\t</Parameters>\n")
+    }
+    for d in doc.datasets {
+        out.push("\t<Dataset id=\"${escape(d.id,xp)?}\">\n\t\t<ColumnInfo>\n")
+        if !xp { xml_columns(mut out, d.constants, true, xp)? }
+        xml_columns(mut out, d.columns, false, xp)?
+        if xp { xml_columns(mut out, d.constants, true, xp)? }
+        out.push("\t\t</ColumnInfo>\n\t\t<Rows>\n")
+        for r in d.rows {
+            let tag = match r.kind {
+                "I" => " type=\"insert\"", "D" => " type=\"delete\"", "U" => " type=\"update\"", _ => ""
+            }
+            out.push("\t\t\t<Row$tag>\n")
+            write_cols(mut out, d.columns, r.values, false, xp)?
+            if r.original is .Some(old) {
+                out.push("\t\t\t\t<OrgRow>\n")
+                write_cols(mut out, d.columns, old, true, xp)?
+                out.push("\t\t\t\t</OrgRow>\n")
+            }
+            out.push("\t\t\t</Row>\n")
+        }
+        out.push("\t\t</Rows>\n\t</Dataset>\n")
+    }
+    out.push("</Root>\n")
+    out
+}

@@ -1,0 +1,179 @@
+namespace xapi_blood
+
+priv fn unique(v: std.json.Value) fails { Invalid } {
+    match v {
+        .Object { keys, values } => {
+            let seen = Set.new<str>()
+            for i in 0..keys.len() {
+                if !seen.insert(keys[i].clone()) { fail Invalid {} }
+                unique(values[i])?
+            }
+        },
+        .List { items } => { for i in 0..items.len() { unique(items[i])? } },
+        _ => {}
+    }
+}
+
+priv fn json_cell(v: std.json.Value) -> Cell {
+    if v.is_null() { return Cell {} }
+    if v.is_number() || v.is_bool() { return val(v.encode()) }
+    val(v.as_str() ?? "")
+}
+
+priv fn json_type(v: std.json.Value) -> str {
+    let t = txt(v,"type")
+    if t.is_empty() { "STRING" } else { normalized(t,"UNDEFINED") }
+}
+
+priv fn json_columns(info: std.json.Value, key: str) -> Vec<Field> fails { Invalid } {
+    let result = Vec.new<Field>()
+    for c in items(info, key)? {
+        if c.get_view("size").is_some() && !get(c,"size").is_str() { fail Invalid {} }
+        result.push(Field { id: required(c)?, kind: json_type(c), size: txt(c,"size"), cell: json_cell(get(c,"value")) })
+    }
+    result
+}
+
+priv fn read_json(data: [u8]) -> Document needs { Native } fails { Invalid } {
+    let .Ok(root) = try std.json.decode_value_bytes(data, 64) else { fail Invalid {} }
+    unique(root)?
+    if !root.is_object() || root.get_view("version").is_some() && !get(root,"version").is_str() { fail Invalid {} }
+    let doc = Document {}
+    let budget: u64 = 2000000
+    for p in items(root,"Parameters")? {
+        let t = json_type(p)
+        let raw = json_cell(get(p,"value"))
+        if t == "UNDEFINED" && raw.text.is_some() { t = "STRING" }
+        doc.parameters.push(Field { id: required(p)?, cell: typed(raw, t, t == "BLOB"), kind: t })
+    }
+    for ds in items(root,"Datasets")? {
+        let info = get(ds,"ColumnInfo")
+        if ds.get_view("ColumnInfo").is_some() && !info.is_object() { fail Invalid {} }
+        let d = Dataset { id: required(ds)?, columns: json_columns(info,"Column")?, constants: json_columns(info,"ConstColumn")? }
+        for row in items(ds,"Rows")? {
+            fill(mut budget, d)?
+            let k = if row.get_view("_RowType_").is_some() { txt(row,"_RowType_") } else { "N" }
+            if !row.is_object() || !row_kind(k) { fail Invalid {} }
+            let r = Row { kind: k }
+            for c in d.columns { r.values.insert(c.id.clone(), typed(json_cell(get(row, c.id)), c.kind, false)) }
+            for c in d.constants { r.values.insert(c.id.clone(), c.cell.clone()) }
+            add_row(mut d, move r, true)?
+        }
+        doc.datasets.push(d)
+    }
+    doc
+}
+
+// json-simple iterates Java HashMap buckets, hashing UTF-16 code units.
+@overflow(wrap)
+priv fn hash_key(s: str) -> u64 {
+    let h: u32 = 0
+    for c in s.chars() {
+        let n = c.to_u64().to_u32()
+        if n < 65536 { h = h*31+n }
+        else {
+            h = h*31+0xd800+((n-65536)>>10)
+            h = h*31+0xdc00+(n&1023)
+        }
+    }
+    (h^(h>>16)).to_u64()
+}
+
+priv fn json_string(s: str) -> str {
+    let out = "\""
+    let hex = "0123456789ABCDEF"
+    for c in s.chars() {
+        let n = c.to_u64()
+        match n {
+            34 => out.push("\\\""), 92 => out.push("\\\\"), 47 => out.push("\\/"),
+            8 => out.push("\\b"), 12 => out.push("\\f"), 10 => out.push("\\n"),
+            13 => out.push("\\r"), 9 => out.push("\\t"),
+            _ => {
+                if n < 32 || n >= 127 && n <= 159 || n >= 8192 && n <= 8447 {
+                    out.push("\\u")
+                    for shift in [12u64, 8, 4, 0] {
+                        let i = (n>>shift)&15
+                        out.push(hex[i..i+1])
+                    }
+                } else { std.text.push_char(mut out, c) }
+            }
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv struct Entry { key: str, value: str, index: u64, hash: u64 }
+priv struct Object { entries: Vec<Entry> = [] }
+priv fn Object.put(mut obj: Object, k: str, move v: str) {
+    let index = obj.entries.len()
+    obj.entries.push(Entry { key: k.clone(), value: v, index, hash: hash_key(k) })
+}
+
+priv fn Object.string(mut obj: Object, k: str, v: str) { obj.put(k, json_string(v)) }
+priv fn Object.array(mut obj: Object, k: str, a: Vec<str>) {
+    if !a.is_empty() { obj.put(k,"[${join(a)}]") }
+}
+
+priv fn Object.render(move obj: Object) -> str {
+    let capacity: u64 = 16
+    while obj.entries.len()>capacity*3/4 { capacity *= 2 }
+    let mask = capacity-1
+    obj.entries.sort_by { a, b => (a.hash&mask).cmp(b.hash&mask).then(a.index.cmp(b.index)) }
+    let parts = Vec.new<str>()
+    for e in obj.entries { parts.push("${json_string(e.key)}:${e.value}") }
+    "{${join(parts)}}"
+}
+
+priv fn json_fields(fields: Vec<Field>, role: str) -> Vec<str> {
+    let result = Vec.new<str>()
+    for c in fields {
+        let o = Object {}
+        o.string("id", c.id)
+        o.string("type", wire(c.kind))
+        if role != "parameter" { o.string("size", size(c, false)) }
+        if role == "column" {
+            if !c.prop.is_empty() { o.string("prop", c.prop) }
+            if !c.sum.is_empty() { o.string("sumtext", c.sum) }
+        } else if role == "constant" {
+            if c.cell.text is .Some(s) { o.string("value", s) }
+            else if c.kind == "BOOLEAN" { o.string("value","0") }
+        } else if scalar(c.kind, c.cell).text is .Some(s) { o.string("value", s) }
+        result.push(Object.render(move o))
+    }
+    result
+}
+
+priv fn json_row(cols: Vec<Field>, kind: str, m: Map<str, Cell>) -> str {
+    let o = Object {}
+    o.string("_RowType_", kind)
+    for c in cols {
+        if kind == "O" && !m.contains(c.id) { continue }
+        if scalar(c.kind, cell_at(m, c.id)).text is .Some(s) { o.string(c.id, s) }
+    }
+    Object.render(move o)
+}
+
+priv fn write_json(doc: Document) -> str {
+    let root = Object {}
+    root.string("version", doc.version)
+    root.array("Parameters", json_fields(doc.parameters,"parameter"))
+    let datasets = Vec.new<str>()
+    for d in doc.datasets {
+        let obj = Object {}
+        obj.string("id", d.id)
+        let info = Object {}
+        info.array("ConstColumn", json_fields(d.constants,"constant"))
+        info.array("Column", json_fields(d.columns,"column"))
+        if !info.entries.is_empty() { obj.put("ColumnInfo", Object.render(move info)) }
+        let rows = Vec.new<str>()
+        for r in d.rows {
+            rows.push(json_row(d.columns, r.kind, r.values))
+            if r.original is .Some(old) { rows.push(json_row(d.columns,"O", old)) }
+        }
+        obj.array("Rows", rows)
+        datasets.push(Object.render(move obj))
+    }
+    root.array("Datasets", datasets)
+    Object.render(move root)
+}

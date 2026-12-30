@@ -1,0 +1,145 @@
+namespace xapi_blood
+
+priv const RS: str = "\x1e"
+priv const US: str = "\x1f"
+priv fn ssv_field(s: str, column: bool) -> Field fails { Invalid } {
+    let parts = s.split(":")
+    if s.is_empty() { fail Invalid {} }
+    if parts.len() < 2 || parts[0].is_empty() { return Field { id: s.clone(), kind:"STRING" } }
+    let raw = parts[1]
+    let t = raw.clone()
+    if (try raw.find("(")) is .Ok(p) {
+        if p == 0 || !raw.ends_with(")") || raw.len() <= p+2 { fail Invalid {} }
+        t = raw[0..p].clone()
+    } else if column && parts.len() > 2 { t = "UNDEFINED" }
+    Field { id: parts[0].clone(), kind: if t.is_empty() { "STRING" } else { normalized(t,"UNDEFINED") } }
+}
+
+priv fn ssv_cell(s: str, t: str, xp: bool, param: bool) -> Cell needs { Native } {
+    let marker = if xp { "\x02" } else { "\x03" }
+    if s == marker {
+        if param && (wire(t) == "float" || wire(t) == "int" && t != "BOOLEAN" || t == "LONG" || t == "ULONG") {
+            return convert("", t, false)
+        }
+        return Cell {}
+    }
+    typed(val(s), t, param || xp)
+}
+
+priv fn ssv_dataset(records: Vec<str>, mut i: u64, xp: bool, mut budget: u64) -> Dataset needs { Native } fails { Invalid } {
+    let header = records[i]
+    if header.len() <= 8 { fail Invalid {} }
+    let d = Dataset { id: header[8..header.len()].clone() }
+    i += 1
+    while i<records.len() {
+        let line = records[i]
+        if line.is_empty() || line.starts_with("Dataset:") { break }
+        i += 1
+        let fields = line.split(US)
+        let k = fields[0]
+        if line.starts_with("_Const_") || line.starts_with("_RowType_") {
+            if k != "_Const_" && k != "_RowType_" { fail Invalid {} }
+            for j in 1..fields.len() {
+                let f = fields[j]
+                if k == "_Const_" {
+                    let .Ok(eq) = try f.find("=") else { continue }
+                    let c = ssv_field(f[0..eq].clone(), false)?
+                    c.cell = val(f[eq+1..f.len()].clone())
+                    d.constants.push(c)
+                } else { d.columns.push(ssv_field(f, true)?) }
+            }
+        } else if row_kind(k) && !d.columns.is_empty() {
+            fill(mut budget, d)?
+            let r = Row { kind: k.clone() }
+            for j in 0..d.columns.len() {
+                let c = d.columns[j]
+                let v = if j+1<fields.len() { ssv_cell(fields[j+1], c.kind, xp, false) } else { Cell { missing: true } }
+                r.values.insert(c.id.clone(), v)
+            }
+            for c in d.constants { r.values.insert(c.id.clone(), c.cell.clone()) }
+            add_row(mut d, move r, false)?
+        }
+    }
+    d
+}
+
+priv fn read_ssv(s: str, xp: bool) -> Document needs { Native } fails { Invalid } {
+    let records = s.split(RS)
+    let doc = Document {}
+    if records.is_empty() || (records[0] != "SSV" && !records[0].starts_with("SSV:")) { return doc }
+    let budget: u64 = 2000000
+    let i: u64 = 1
+    let params = std.OrderedMap.new<str, Field>()
+    while i<records.len() {
+        let record = records[i]
+        if record.starts_with("Dataset:") {
+            doc.datasets.push(ssv_dataset(records, mut i, xp, mut budget)?)
+            continue
+        }
+        i += 1
+        for f in record.split(US) {
+            let .Ok(eq) = try f.find("=") else { continue }
+            let p = ssv_field(f[0..eq].clone(), false)?
+            if p.kind == "UNDEFINED" { p.kind = "STRING" }
+            p.cell = ssv_cell(f[eq+1..f.len()].clone(), p.kind, xp, true)
+            let _ = params.remove(p.id)
+            params.insert(p.id.clone(), p)
+        }
+    }
+    params.for_each { _, p => doc.parameters.push(p.clone()) }
+    doc
+}
+
+priv fn token(s: str) -> str fails { Invalid } {
+    if s.contains(RS) || s.contains(US) { fail Invalid {} }
+    s.clone()
+}
+
+priv fn ssv_text(v: Cell, t: str, xp: bool) -> str fails { Invalid } {
+    if v.text is .Some(s) { return token(s)? }
+    if t == "BOOLEAN" { "0" } else if xp { "" } else { "\x03" }
+}
+
+priv fn ssv_row(mut out: str, cols: Vec<Field>, kind: str, m: Map<str, Cell>, xp: bool) fails { Invalid } {
+    out.push(kind)
+    for c in cols {
+        out.push(US)
+        out.push(ssv_text(cell_at(m, c.id), if kind == "O" { "STRING" } else { c.kind.clone() }, xp)?)
+    }
+    out.push(RS)
+}
+
+priv fn write_ssv(doc: Document, xp: bool) -> str fails { Invalid } {
+    let out = "SSV:UTF-8$RS"
+    for p in doc.parameters {
+        out.push("${token(p.id)?}:${wire(p.kind)}")
+        if !p.cell.missing {
+            out.push("=")
+            if p.kind != "BLOB" || p.cell.text.is_some() { out.push(ssv_text(p.cell, p.kind, xp)?) }
+        }
+        out.push(RS)
+    }
+    for i in 0..doc.datasets.len() {
+        let d = doc.datasets[i]
+        out.push("Dataset:${token(d.id)?}$RS")
+        if !d.constants.is_empty() {
+            out.push("_Const_")
+            for c in d.constants {
+                out.push("$US${token(c.id)?}:${wire(c.kind)}(${token(size(c,true))?})")
+                if !c.cell.missing { out.push("=${token(c.cell.text ?? "")?}") }
+            }
+            out.push(RS)
+        }
+        if d.columns.is_empty() { fail Invalid {} }
+        out.push("_RowType_")
+        for c in d.columns { out.push("$US${token(c.id)?}:${wire(c.kind)}(${token(size(c,true))?})") }
+        out.push(RS)
+        for r in d.rows {
+            ssv_row(mut out, d.columns, r.kind, r.values, xp)?
+            if r.original is .Some(old) { ssv_row(mut out, d.columns,"O", old, xp)? }
+        }
+        if !xp || i+1<doc.datasets.len() { out.push(RS) }
+    }
+    if !xp && doc.datasets.is_empty() { out.push(RS) }
+    out
+}

@@ -1,0 +1,154 @@
+namespace xapi_blood
+
+priv fn read_cell(v: std.json.Value) -> Cell {
+    if v.is_null() || txt(v,"state") == "null" { return Cell {} }
+    if txt(v,"state") == "missing" { return Cell { missing: true } }
+    val(txt(v,"lexical"))
+}
+
+priv fn field(v: std.json.Value) -> Field fails { Invalid } {
+    let t = upper(txt(v,"type")).replace("_","")
+    if t.is_empty() { t = "STRING" }
+    if !known(t) { fail Invalid {} }
+    let n = get(v,"size")
+    Field { id: required(v)?, kind: t, size: if n.is_number() { n.encode() } else { txt(v,"size") },
+        prop: txt(v,"prop"), sum: txt(v,"sumtext") }
+}
+
+priv fn source(c: Cell, t: str, constant: bool) -> Cell needs { Native } fails { Invalid } {
+    if constant && t == "BOOLEAN" && !c.missing { return convert(c.text ?? "", t, true) }
+    let .Some(s) = c.text else { return c.clone() }
+    if (t == "BLOB" || t == "FILE") && b64(unbase(s)?) != s { fail Invalid {} }
+    if constant || s.is_empty() { return c.clone() }
+    convert(s, t, true)
+}
+
+priv fn read_values(row: std.json.Value, cols: Vec<Field>) -> Map<str, Cell> {
+    let m = Map.new<str, Cell>()
+    let values = get(row,"values")
+    for c in cols {
+        if values.get_view(c.id) is .Some(v) { m.insert(c.id.clone(), read_cell(v)) }
+    }
+    m
+}
+
+priv fn save(v: std.json.Value, fallback: u64) -> u64 fails { Invalid } {
+    let n = get(v,"saveType").as_u64() ?? fallback
+    if n > 5 { fail Invalid {} }
+    if n == 0 { fallback } else { n }
+}
+
+priv fn from_value(v: std.json.Value) -> Document fails { Invalid } {
+    if !v.is_object() { fail Invalid {} }
+    let doc = Document { version: get(get(v,"wire"),"version").as_str() ?? "1.0" }
+    let mode = save(v, 2)?
+    let budget: u64 = 2000000
+    for p in items(v,"parameters")? {
+        let f = field(p)?
+        f.cell = read_cell(p)
+        doc.parameters.push(f)
+    }
+    for ds in items(v,"datasets")? {
+        let d = Dataset { id: required(ds)?, alias: txt(get(ds,"wire"),"alias") }
+        for c in items(ds,"columns")? { d.columns.push(field(c)?) }
+        for c in items(ds,"constColumns")? {
+            let f = field(c)?
+            f.cell = read_cell(get(c,"value"))
+            d.constants.push(f)
+        }
+        let how = save(ds, mode)?
+        for r in items(ds,"rows")? {
+            let k = upper(get(r,"type").as_str() ?? "N")
+            if !row_kind(k) { fail Invalid {} }
+            if k == "O" { continue }
+            if k == "D" {
+                if how == 2 || how == 3 { continue }
+            } else if how == 4 || (how >= 3 && k == "N") { continue }
+            fill(mut budget, d)?
+            let row = Row { kind: if how == 2 { "N" } else { k.clone() }, values: read_values(r, d.columns) }
+            if k == "U" {
+                let old = read_values(get(r,"orgRow"), d.columns)
+                for key in old.keys_view() {
+                    if !row.values.contains(key) { row.values.insert(key.clone(), cell_at(old, key)) }
+                }
+                if how != 2 { row.original = .Some(old) }
+            }
+            d.rows.push(row)
+        }
+        doc.datasets.push(d)
+    }
+    doc
+}
+
+priv fn prepare_values(mut m: Map<str, Cell>, cols: Vec<Field>) needs { Native } fails { Invalid } {
+    for c in cols {
+        if m.contains(c.id) {
+            let cell = source(cell_at(m, c.id), c.kind, false)?
+            m.insert(c.id.clone(), cell)
+        }
+    }
+}
+
+priv fn prepare(mut doc: Document) needs { Native } fails { Invalid } {
+    for p in mut doc.parameters {
+        if !known(p.kind) { fail Invalid {} }
+        p.cell = source(p.cell, p.kind, false)?
+    }
+    for d in mut doc.datasets { prepare_dataset(mut d)? }
+}
+
+priv fn prepare_dataset(mut d: Dataset) needs { Native } fails { Invalid } {
+    for c in d.columns { if !known(c.kind) { fail Invalid {} } }
+    for c in mut d.constants {
+        if !known(c.kind) { fail Invalid {} }
+        c.cell = source(c.cell, c.kind, true)?
+    }
+    for r in mut d.rows {
+        if !row_kind(r.kind) || r.kind == "O" { fail Invalid {} }
+        prepare_values(mut r.values, d.columns)?
+        if r.kind == "U" {
+            let old = r.original.clone() ?? Map.new<str, Cell>()
+            prepare_values(mut old, d.columns)?
+            r.original = .Some(old)
+        }
+    }
+    order_rows(mut d)
+}
+
+priv fn row_kind(k: str) -> bool { k == "N" || k == "I" || k == "D" || k == "U" || k == "O" }
+priv fn order_rows(mut d: Dataset) {
+    let deleted = Vec.new<Row>()
+    let rows = std.mem.replace(mut d.rows, [])
+    for r in move rows {
+        if r.kind == "D" { deleted.push(r) } else { d.rows.push(r) }
+    }
+    for r in move deleted { d.rows.push(r) }
+}
+
+priv fn add_row(mut d: Dataset, move r: Row, strict: bool) fails { Invalid } {
+    if r.kind != "O" { d.rows.push(r)
+        return }
+    let n = d.rows.len()
+    if n > 0 && d.rows[n-1].kind == "U" { d.rows[n-1].original = .Some(r.values) }
+    else if strict { fail Invalid {} }
+}
+
+priv fn fill(mut budget: u64, d: Dataset) fails { Invalid } {
+    let n = d.columns.len()+d.constants.len()
+    if n>budget { fail Invalid {} }
+    budget -= n
+}
+
+priv fn finish(mut doc: Document) {
+    for ds in mut doc.datasets {
+        for r in mut ds.rows {
+            if r.original is .Some(old) {
+                let any = for k in old.keys_view() {
+                    if cell_at(old, k).text.is_some() { break true }
+                } else { false }
+                if !any { r.original = .None }
+            }
+        }
+        order_rows(mut ds)
+    }
+}

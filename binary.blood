@@ -1,0 +1,237 @@
+namespace xapi_blood
+
+priv fn word(mut r: std.bytes.Reader) -> u64 fails { Invalid } {
+    let .Some(n) = r.u16_be() else { fail Invalid {} }
+    n.to_u64()
+}
+
+priv fn length(mut r: std.bytes.Reader) -> u64 fails { Invalid } {
+    let n = word(mut r)?
+    if n < 32768 { n } else { (n-32768)*65536+word(mut r)? }
+}
+
+priv fn string_bytes(data: [u8]) -> str fails { Invalid } {
+    let .Ok(s) = try std.text.from_utf8_slice(data) else { fail Invalid {} }
+    s
+}
+
+priv fn short_string(mut r: std.bytes.Reader) -> str fails { Invalid } {
+    let n = word(mut r)?
+    let .Some(data) = r.take(n) else { fail Invalid {} }
+    string_bytes(data)?
+}
+
+priv fn variant(tag: u64) -> str {
+    match tag {
+        2 => "BOOLEAN", 3 => "INT", 4 => "DOUBLE", 21 => "STRING",
+        26 => "BLOB", 40 => "BIGDECIMAL", 41 => "DATETIME", _ => "UNDEFINED"
+    }
+}
+
+priv fn binary_cell(mut r: std.bytes.Reader, tag: u64, t: str) -> Cell needs { Native } fails { Invalid } {
+    match tag {
+        0 | 1 => Cell {},
+        2 => val(if word(mut r)? == 0 { "false" } else { "true" }),
+        3 => {
+            let .Some(n) = r.i32_be() else { fail Invalid {} }
+            val("$n")
+        },
+        4 | 41 => {
+            let .Some(bits) = r.u64_be() else { fail Invalid {} }
+            let x = std.f64.from_bits(bits)
+            if tag == 4 { return val(number_text(x, false, true)) }
+            if std.f64.is_nan(x) || x < -8.64e15 || x > 8.64e15 { fail Invalid {} }
+            val(date_text(x.to_i64(), t))
+        },
+        21 | 26 | 40 => {
+            let n = length(mut r)?
+            let .Some(data) = r.take(n) else { fail Invalid {} }
+            if tag == 26 || t == "BLOB" || t == "FILE" { val(b64(data)) } else { val(string_bytes(data)?) }
+        },
+        _ => { fail Invalid {} }
+    }
+}
+
+priv fn block_end(mut r: std.bytes.Reader) -> u64 fails { Invalid } {
+    if word(mut r)? != 5000 { fail Invalid {} }
+    let len = length(mut r)?
+    if len>r.remaining() { fail Invalid {} }
+    r.pos()+len
+}
+
+priv fn variables(mut r: std.bytes.Reader) -> Vec<Field> needs { Native } fails { Invalid } {
+    let end = block_end(mut r)?
+    let n = word(mut r)?
+    let vars = Vec.new<Field>()
+    for i in 0..n {
+        let id = short_string(mut r)?
+        let tag = word(mut r)?
+        let t = variant(tag)
+        let cell = binary_cell(mut r, tag, t)?
+        vars.push(Field { id, kind: t, index: i, cell })
+    }
+    if r.pos() != end { fail Invalid {} }
+    vars
+}
+
+priv fn binary_values(mut r: std.bytes.Reader, cols: Vec<Field>) -> Map<str, Cell> needs { Native } fails { Invalid } {
+    let n = word(mut r)?
+    let m = Map.new<str, Cell>()
+    for i in 0..n {
+        let tag = word(mut r)?
+        let t = if i<cols.len() { cols[i].kind.clone() } else { variant(tag) }
+        let cell = binary_cell(mut r, tag, t)?
+        if i<cols.len() { m.insert(cols[i].id.clone(), cell) }
+    }
+    for i in n..cols.len() { m.insert(cols[i].id.clone(), Cell { missing: true }) }
+    m
+}
+
+priv fn read_binary(data: [u8]) -> Document needs { Native } fails { Invalid } {
+    if data.is_empty() { fail Invalid {} }
+    let r = std.bytes.Reader.new(data)
+    let doc = Document {}
+    let budget: u64 = 2000000
+    let types: Vec<str> = ["UNDEFINED","STRING","INT","DOUBLE","BIGDECIMAL","DATE","TIME","DATETIME","BLOB"]
+    while !r.is_empty() {
+        let mark = word(mut r)?
+        if mark == 0xfe10 && r.pos() == 2 {
+            doc.parameters = variables(mut r)?
+            continue
+        }
+        if mark != 0xfe01 { fail Invalid {} }
+        let end = block_end(mut r)?
+        let id = short_string(mut r)?
+        if word(mut r)? != 0xfe10 { fail Invalid {} }
+        let d = Dataset { id, constants: variables(mut r)? }
+        let count = word(mut r)?
+        for i in 0..count {
+            let name = short_string(mut r)?
+            let code = word(mut r)?
+            let _ = word(mut r)?
+            let attr = word(mut r)?
+            if (attr&0xf000) == 0x6000 { let _ = short_string(mut r)? }
+            d.columns.push(Field { id: name, kind: types.get(code) ?? "UNDEFINED", index: d.constants.len()+i })
+        }
+        if r.pos() != end { fail Invalid {} }
+        loop {
+            let len = length(mut r)?
+            let stop = r.pos()+len
+            let code = word(mut r)?
+            if len == 0 && code == 0 { break }
+            if len < 2 || stop>data.len() { fail Invalid {} }
+            fill(mut budget, d)?
+            let k = match code { 2 => "I", 4 => "U", 8 => "D", _ => "N" }
+            let row = Row { kind: k, values: binary_values(mut r, d.columns)? }
+            if code == 4 { row.original = .Some(binary_values(mut r, d.columns)?) }
+            if r.pos() != stop { fail Invalid {} }
+            for c in d.constants { row.values.insert(c.id.clone(), c.cell.clone()) }
+            d.rows.push(row)
+        }
+        doc.datasets.push(d)
+    }
+    doc
+}
+
+priv fn put_count(mut out: std.bytes.Bytes, n: u64) fails { Invalid } {
+    if n > 65535 { fail Invalid {} }
+    out.push_u16_be(n.to_u16())
+}
+
+priv fn put_string(mut out: std.bytes.Bytes, s: str) fails { Invalid } {
+    put_count(mut out, s.len())?
+    out.push_str(s)
+}
+
+priv fn put_block(mut out: std.bytes.Bytes, data: [u8]) fails { Invalid } {
+    if data.len()>LIMIT { fail Invalid {} }
+    if data.len() < 32768 { out.push_u16_be(data.len().to_u16()) }
+    else { out.push_u32_be(0x80000000 | data.len().to_u32()) }
+    out.push_bytes(data)
+}
+
+priv fn put_value(mut out: std.bytes.Bytes, t: str, v: Cell) needs { Native } fails { Invalid } {
+    let .Some(s) = v.text else { out.push_u16_be(0)
+        return }
+    match wire(t) {
+        "int" => {
+            if s.is_empty() { fail Invalid {} }
+            out.push_u16_be(3)
+            out.push_u32_be((num(s)&4294967295).to_u32())
+        },
+        "float" => {
+            out.push_u16_be(4)
+            out.push_u64_be(std.f64.to_bits(std.num.parse_f64(s) ?? 0.0))
+        },
+        "date" | "time" | "datetime" => {
+            let .Some(ms) = millis(s, t, true) else { fail Invalid {} }
+            out.push_u16_be(41)
+            out.push_u64_be(std.f64.to_bits(ms.to_f64()))
+        },
+        "blob" => {
+            out.push_u16_be(26)
+            put_block(mut out, unbase(s)?)?
+        },
+        "null" => out.push_u16_be(0),
+        _ => {
+            out.push_u16_be(if wire(t) == "bigdecimal" { 40 } else { 21 })
+            put_block(mut out, s)?
+        }
+    }
+}
+
+priv fn put_vars(mut out: std.bytes.Bytes, fields: Vec<Field>, constant: bool) needs { Native } fails { Invalid } {
+    let block = std.bytes.Bytes.new()
+    put_count(mut block, fields.len())?
+    for f in fields {
+        put_string(mut block, f.id)?
+        let t = f.kind
+        let v = f.cell.clone()
+        if v.text.is_none() && (wire(t) == "int" || wire(t) == "float" || t == "LONG" || t == "ULONG") { v = val("0") }
+        if constant && v.text.is_some() { v = convert(v.text ?? "", t, true) }
+        put_value(mut block, t, v)?
+    }
+    out.push_u16_be(0xfe10)
+    out.push_u16_be(5000)
+    put_block(mut out, block)?
+}
+
+priv fn put_values(mut out: std.bytes.Bytes, cols: Vec<Field>, m: Map<str, Cell>) needs { Native } fails { Invalid } {
+    put_count(mut out, cols.len())?
+    for c in cols { put_value(mut out, c.kind, cell_at(m, c.id))? }
+}
+
+priv fn write_binary(doc: Document) -> Vec<u8> needs { Native } fails { Invalid } {
+    let out = std.bytes.Bytes.new()
+    if !doc.parameters.is_empty() { put_vars(mut out, doc.parameters, false)? }
+    for d in doc.datasets {
+        let h = std.bytes.Bytes.new()
+        put_string(mut h, if d.alias.is_empty() { d.id.clone() } else { d.alias.clone() })?
+        put_vars(mut h, d.constants, true)?
+        put_count(mut h, d.columns.len())?
+        for c in d.columns {
+            put_string(mut h, c.id)?
+            h.push_u16_be(match wire(c.kind) {
+                "string" => 1, "int" => 2, "float" => 3, "bigdecimal" => 4,
+                "date" => 5, "time" => 6, "datetime" => 7, "blob" => 8, _ => 0
+            })
+            h.push_u16_be((num(size(c, false))&65535).to_u16())
+            if upper(c.prop) == "SUM" {
+                h.push_u16_be(0x6000)
+                put_string(mut h, c.sum)?
+            } else { h.push_u16_be(1) }
+        }
+        out.push_u16_be(0xfe01)
+        out.push_u16_be(5000)
+        put_block(mut out, h)?
+        for row in d.rows {
+            let body = std.bytes.Bytes.new()
+            body.push_u16_be(match row.kind { "I" => 2, "U" => 4, "D" => 8, _ => 1 })
+            put_values(mut body, d.columns, row.values)?
+            if row.original is .Some(old) { put_values(mut body, d.columns, old)? }
+            put_block(mut out, body)?
+        }
+        out.push_u32_be(0)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,67 @@
+namespace xapi_blood
+
+priv fn number_text(x: f64, single: bool, binary: bool) -> str {
+    if std.f64.is_nan(x) { return "NaN" }
+    if std.f64.is_infinite(x) || single && std.f32.is_infinite(x.to_f32()) {
+        if binary { return if x < 0.0 { "-Inf.0" } else { "+Inf.0" } }
+        return if x < 0.0 { "-Infinity" } else { "Infinity" }
+    }
+    let s = ""
+    if single { std.text.push_f32_shortest(mut s, x.to_f32()) }
+    else { std.text.push_f64_shortest(mut s, x) }
+    let sign = if s.starts_with("-") { "-" } else { "" }
+    let parts = lower(s).split("e")
+    let raw = parts[0].replace("-","")
+    let digits = raw.replace(".","")
+    let start: u64 = 0
+    let end = digits.len()
+    while start<end && digits.byte(start) == 48 { start += 1 }
+    if start == end { return "${sign}0.0" }
+    while digits.byte(end-1) == 48 { end -= 1 }
+    let exp = (raw.find(".") ?? raw.len()).to_i64()-start.to_i64()-1
+    if parts.len() > 1 { exp += num(parts[1]) }
+    let d = digits[start..end].clone()
+    if (binary && (exp < -4 || exp >= 6)) || (!binary && (exp < -3 || exp >= 7)) {
+        let tail = if d.len() > 1 { ".${d[1..d.len()]}" } else if binary { "" } else { ".0" }
+        let exponent = "E$exp"
+        if binary {
+            let abs = if exp < 0 { -exp } else { exp }
+            let prefix = if exp < 0 { "-" } else { "+" }
+            let zero = if abs < 10 { "0" } else { "" }
+            exponent = "e$prefix$zero$abs"
+        }
+        return "$sign${d[0..1]}$tail$exponent"
+    }
+    let zeros = "0000000"
+    if exp < 0 { return "${sign}0.${zeros[0..(-exp-1).to_u64()]}$d" }
+    let pos = (exp+1).to_u64()
+    if pos >= d.len() { return "$sign$d${zeros[0..pos-d.len()]}.0" }
+    "$sign${d[0..pos]}.${d[pos..d.len()]}"
+}
+
+priv fn integer(s: str, wide: bool) -> str {
+    let v = s.trim().replace(",","")
+    let n = num(v)
+    if !wide && lower(v).starts_with("0x") { n = std.num.parse_i64_radix(v[2..v.len()], 16) ?? 0 }
+    if v.contains(".") {
+        let .Some(d) = parse_decimal(v) else { return "0" }
+        return decimal_integer(d, wide)
+    }
+    if !wide && (n < -2147483648 || n > 2147483647) { return "0" }
+    "$n"
+}
+
+// BigDecimal.intValue and longValue truncate first, then keep the low bits.
+@overflow(wrap)
+priv fn decimal_integer(d: Decimal, wide: bool) -> str {
+    if d.scale <= -64 || d.scale >= d.digits.len().to_i64() { return "0" }
+    let n: i64 = 0
+    let count = (d.digits.len().to_i64()-d.scale).to_u64()
+    for i in 0..count {
+        n *= 10
+        if i < d.digits.len() { n += d.digits.byte(i).to_i64()-48 }
+    }
+    if d.sign == "-" { n = -n }
+    if !wide { n = ((n+2147483648)&4294967295)-2147483648 }
+    "$n"
+}
