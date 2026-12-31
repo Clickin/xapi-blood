@@ -70,3 +70,85 @@ test "borrowed encoding agrees with normalization" {
         assert (try encode("nexacro-ssv", doc, false)).is_err()
     }
 }
+
+test "XML tokens preserve split text, empty attributes and row type validation" {
+    provide { Native } {
+        let p = "xplatform-xml-5000"
+        let xml = r#"<Root><Dataset id="d"><ColumnInfo><Column type="STRING" id="A&amp;B"/></ColumnInfo><Rows><Row><Col extra="" id="A&amp;B">서울&amp;<![CDATA[<>]]><b>끝</b></Col></Row></Rows></Dataset></Root>"#
+        let d = decode(p, xml)?
+        let row = d.datasets[0].rows[0]
+        assert row.kind == "N"
+        assert cell_at(row.values, "A&B").text == .Some("서울&<>끝")
+        assert (try decode(p, xml.replace("<Row>", "<Row type=\"\">"))).is_err()
+    }
+}
+
+test "streamed rows preserve wrappers, overrides and originals" {
+    provide { Native } {
+        let p = "nexacro-xml-4000"
+        let xml = r#"<Root><Datasets><Dataset id="d"><ColumnInfo><Column id="a" type="string"/></ColumnInfo><Rows><Row type="update"><Org_Row><Col id="a">override</Col></Org_Row><OrgRow><Col id="a">old</Col></OrgRow><Col id="a">new</Col></Row><Row><Col id="a"/></Row></Rows></Dataset></Datasets><Dataset id="empty"/></Root>"#
+        let doc = decode(p, xml)?
+        assert doc.datasets.len() == 2
+        let rows = doc.datasets[0].rows
+        assert rows.len() == 2 && cell_at(rows[0].values, "a").text == .Some("override")
+        assert rows[0].original is .Some(old) && cell_at(old, "a").text == .Some("old")
+        assert cell_at(rows[1].values, "a").text == .Some("")
+        assert (try decode(p, xml.replace("<Rows>", "<Rows><OrgRow/>"))).is_err()
+        assert (try decode(p, xml.replace("<Col id=\"a\"/>", "<Col id=\"missing\"/>"))).is_err()
+    }
+}
+
+test "canonical integers keep sign and limits" {
+    assert integer("", false) == "0"
+    assert integer("-0", false) == "0"
+    assert integer("+003", false) == "3"
+    assert integer("-999999999", false) == "-999999999"
+    assert integer("-2147483648", false) == "-2147483648"
+    assert integer("9223372036854775808", true) == "0"
+}
+
+test "JSON detects duplicates at either side of the small object threshold" {
+    provide { Native } {
+        let p = "nexacro-json-1.0"
+        assert (try decode(p, r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"a":8}"#)).is_err()
+        assert (try decode(p, r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"a":9}"#)).is_err()
+        let doc = Document {}
+        doc.parameters.push(Field { id: "p", kind: "STRING", cell: val("x") })
+        doc.datasets.push(Dataset { id: "a" })
+        doc.datasets.push(Dataset { id: "b" })
+        let expected = r#"{"Datasets":[{"id":"a"},{"id":"b"}],"Parameters":[{"id":"p","type":"string","value":"x"}],"version":"1.0"}"#
+        assert write_json(doc) == expected
+    }
+}
+
+test "SSV scanner preserves a trailing empty cell and adjacent datasets" {
+    provide { Native } {
+        let header = "_RowType_${US}a${US}b${RS}"
+        let wire = "SSV${RS}Dataset:x${RS}${header}N${US}한글${US}${RS}Dataset:y${RS}${header}N${US}last"
+        let doc = decode("nexacro-ssv", wire)?
+        assert doc.datasets.len() == 2
+        assert cell_at(doc.datasets[0].rows[0].values,"b").text == .Some("")
+        assert cell_at(doc.datasets[1].rows[0].values,"a").text == .Some("last")
+        assert cell_at(doc.datasets[1].rows[0].values,"b").missing
+    }
+}
+
+test "binary missing values and a heap-backed string survive encoding" {
+    provide { Native } {
+        let d = Dataset { id: "d" }
+        d.columns.push(Field { id: "empty", kind: "STRING" })
+        d.columns.push(Field { id: "text", kind: "STRING" })
+        let r = Row { kind: "N" }
+        let long = "a heap-backed string with "
+        long.push("한글")
+        r.values.insert("text", val(long))
+        d.rows.push(r)
+        let doc = Document {}
+        doc.datasets.push(d)
+        let p = "nexacro-binary-5000"
+        let value = decode(p, encode(p, doc, false)?)?
+        let cells = value.datasets[0].rows[0].values
+        assert cell_at(cells,"empty").text.is_none()
+        assert cell_at(cells,"text").text == .Some(long)
+    }
+}

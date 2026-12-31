@@ -46,7 +46,8 @@ priv fn binary_cell(mut r: std.bytes.Reader, tag: u64, t: str) -> Cell needs { N
         21 | 26 | 40 => {
             let n = length(mut r)?
             let .Some(data) = r.take(n) else { fail Invalid {} }
-            if tag == 26 || t == "BLOB" || t == "FILE" { val(b64(data)) } else { val(string_bytes(data)?) }
+            let text = if tag == 26 || t == "BLOB" || t == "FILE" { b64(data) } else { string_bytes(data)? }
+            Cell { text: .Some(text) }
         },
         _ => { fail Invalid {} }
     }
@@ -76,7 +77,7 @@ priv fn variables(mut r: std.bytes.Reader) -> Vec<Field> needs { Native } fails 
 
 priv fn binary_values(mut r: std.bytes.Reader, cols: Vec<Field>) -> Map<str, Cell> needs { Native } fails { Invalid } {
     let n = word(mut r)?
-    let m = Map.new<str, Cell>()
+    let m = Map.with_capacity<str, Cell>(cols.len())
     for i in 0..n {
         let tag = word(mut r)?
         let t = if i<cols.len() { cols[i].kind.clone() } else { variant(tag) }
@@ -153,7 +154,8 @@ priv fn put_block(mut out: std.bytes.Bytes, data: [u8]) fails { Invalid } {
 priv fn put_value(mut out: std.bytes.Bytes, t: str, v: Cell) needs { Native } fails { Invalid } {
     let .Some(s) = v.text else { out.push_u16_be(0)
         return }
-    match wire(t) {
+    let kind = wire(t)
+    match kind {
         "int" => {
             if s.is_empty() { fail Invalid {} }
             out.push_u16_be(3)
@@ -174,7 +176,7 @@ priv fn put_value(mut out: std.bytes.Bytes, t: str, v: Cell) needs { Native } fa
         },
         "null" => out.push_u16_be(0),
         _ => {
-            out.push_u16_be(if wire(t) == "bigdecimal" { 40 } else { 21 })
+            out.push_u16_be(if kind == "bigdecimal" { 40 } else { 21 })
             put_block(mut out, s)?
         }
     }
@@ -198,11 +200,14 @@ priv fn put_vars(mut out: std.bytes.Bytes, fields: Vec<Field>, constant: bool) n
 
 priv fn put_values(mut out: std.bytes.Bytes, cols: Vec<Field>, m: Map<str, Cell>) needs { Native } fails { Invalid } {
     put_count(mut out, cols.len())?
-    for c in cols { put_value(mut out, c.kind, cell_at(m, c.id))? }
+    for c in cols {
+        if m.get_view(c.id) is .Some(cell) { put_value(mut out, c.kind, cell)? }
+        else { out.push_u16_be(0) }
+    }
 }
 
 priv fn write_binary(doc: Document) -> Vec<u8> needs { Native } fails { Invalid } {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(row_hint(doc))
     if !doc.parameters.is_empty() { put_vars(mut out, doc.parameters, false)? }
     for d in doc.datasets {
         let h = std.bytes.Bytes.new()

@@ -158,8 +158,6 @@ priv fn finish(mut doc: Document) {
     }
 }
 
-// Already formatted integers with fewer than 10 (19 for LONG) digits always fit.
-// Boundary lengths and non-canonical forms still use the driver's conversion.
 priv fn unchanged(t: str, v: Cell) -> bool {
     if t == "STRING" || t == "CHAR" { return true }
     let .Some(s) = v.text else { return true }
@@ -169,13 +167,7 @@ priv fn unchanged(t: str, v: Cell) -> bool {
         "LONG" | "ULONG" => 19,
         _ => { return false }
     }
-    let start: u64 = if s.starts_with("-") { 1 } else { 0 }
-    if start == s.len() || s.len()-start >= limit { return false }
-    if s.byte(start) == 48 { return s == "0" }
-    for i in start..s.len() {
-        if s.byte(i) < 48 || s.byte(i) > 57 { return false }
-    }
-    true
+    canonical_integer(s, limit)
 }
 
 // Borrow documents that need neither conversion nor deleted-row reordering.

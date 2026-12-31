@@ -15,14 +15,26 @@ test "encode 1000 rows" {
         }
         let doc = Document {}
         doc.datasets.push(d)
-        for p in ["nexacro-json-1.0", "nexacro-xml-4000", "nexacro-ssv", "nexacro-binary-5000"] {
+        for p in ["nexacro-json-1.0", "nexacro-xml-4000", "xplatform-xml-5000", "nexacro-ssv", "nexacro-binary-5000"] {
             let expected = encode(p, doc, false)?
-            assert decode(p, expected)?.datasets[0].rows.len() == 1000
+            let input = decode(p, expected)?
+            assert input.datasets[0].rows.len() == 1000
+            assert encode(p, input, false)? == expected
+            let calls = std.perf.heap_allocs()
+            let memory = std.perf.heap_bytes()
+            let begin = std.perf.now_ns()
+            let rows: u64 = 0
+            for j in 0..10 { rows += decode(p, expected)?.datasets[0].rows.len() }
+            let elapsed = (std.perf.now_ns()-begin)/10000
+            let allocations = (std.perf.heap_allocs()-calls)/10
+            let allocated = (std.perf.heap_bytes()-memory)/10
+            assert rows == 10000
+            std.sys.Stdio.eprintln("$p decode $elapsed us $allocations allocations $allocated bytes")
             let count = std.perf.heap_allocs()
             let size = std.perf.heap_bytes()
             let start = std.perf.now_ns()
             let total: u64 = 0
-            for i in 0..10 { total += encode(p, doc, false)?.len() }
+            for i in 0..10 { total += encode(p, input, false)?.len() }
             let us = (std.perf.now_ns()-start)/10000
             let allocs = (std.perf.heap_allocs()-count)/10
             let bytes = (std.perf.heap_bytes()-size)/10

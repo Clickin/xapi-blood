@@ -5,7 +5,9 @@ priv fn unique(v: std.json.Value) fails { Invalid } {
         .Object { keys, values } => {
             let seen = Set.new<str>()
             for i in 0..keys.len() {
-                if !seen.insert(keys[i].clone()) { fail Invalid {} }
+                if keys.len() <= 8 {
+                    for j in 0..i { if keys[j] == keys[i] { fail Invalid {} } }
+                } else if !seen.insert(keys[i].clone()) { fail Invalid {} }
                 unique(values[i])?
             }
         },
@@ -16,8 +18,7 @@ priv fn unique(v: std.json.Value) fails { Invalid } {
 
 priv fn json_cell(v: std.json.Value) -> Cell {
     if v.is_null() { return Cell {} }
-    if v.is_number() || v.is_bool() { return val(v.encode()) }
-    val(v.as_str() ?? "")
+    Cell { text: .Some(if v.is_number() || v.is_bool() { v.encode() } else { v.as_str() ?? "" }) }
 }
 
 priv fn json_type(v: std.json.Value) -> str {
@@ -54,8 +55,12 @@ priv fn read_json(data: [u8]) -> Document needs { Native } fails { Invalid } {
             fill(mut budget, d)?
             let k = if row.get_view("_RowType_").is_some() { txt(row,"_RowType_") } else { "N" }
             if !row.is_object() || !row_kind(k) { fail Invalid {} }
-            let r = Row { kind: k }
-            for c in d.columns { r.values.insert(c.id.clone(), typed(json_cell(get(row, c.id)), c.kind, false)) }
+            let r = Row { kind: k, values: Map.with_capacity<str, Cell>(d.columns.len()+d.constants.len()) }
+            for c in d.columns {
+                let v = if row.get_view(c.id) is .Some(raw) { json_cell(raw) } else { Cell {} }
+                if c.kind == "STRING" { r.values.insert(c.id.clone(), v) }
+                else { r.values.insert(c.id.clone(), typed(v, c.kind, false)) }
+            }
             for c in d.constants { r.values.insert(c.id.clone(), c.cell.clone()) }
             add_row(mut d, move r, true)?
         }
@@ -166,7 +171,7 @@ priv fn json_fields(fields: Vec<Field>, role: str) -> Vec<str> {
         } else if role == "constant" {
             if c.cell.text is .Some(s) { o.string("value", s) }
             else if c.kind == "BOOLEAN" { o.string("value","0") }
-        } else if scalar(c.kind, c.cell).text is .Some(s) { o.string("value", s) }
+        } else if scalar(c.kind, c.cell) is .Some(s) { o.string("value", s) }
         result.push(Object.render(move o))
     }
     result
@@ -175,7 +180,7 @@ priv fn json_fields(fields: Vec<Field>, role: str) -> Vec<str> {
 // Reuse quoted keys and their bucket order until the number of emitted fields
 // crosses a HashMap resize threshold. Omitted cells do not occupy a bucket.
 priv struct RowWriter {
-    keys: Vec<Entry> = [], values: Vec<Option<str>> = [], mask: u64 = 0, out: str = "["
+    keys: Vec<Entry> = [], mask: u64 = 0, out: str = "["
 }
 
 priv fn RowWriter.key(mut w: RowWriter, id: str) {
@@ -183,27 +188,31 @@ priv fn RowWriter.key(mut w: RowWriter, id: str) {
     w.keys.push(Entry { key: json_string(id), value: "", index, hash: hash_key(id) })
 }
 
+priv fn row_text(cols: Vec<Field>, kind: str, m: Map<str, Cell>, index: u64) -> Option<view str> from { kind, m } {
+    if index == 0 { return .Some(kind) }
+    let c = cols[index-1]
+    if m.get_view(c.id) is .Some(v) { return scalar(c.kind, v) }
+    if kind != "O" && c.kind == "BOOLEAN" { return .Some("0") }
+    .None
+}
+
 priv fn RowWriter.append(mut w: RowWriter, cols: Vec<Field>, kind: str, m: Map<str, Cell>) {
-    w.values.clear()
-    w.values.push(.Some(kind.clone()))
     let count: u64 = 1
-    for c in cols {
-        let value: Option<str> = .None
-        if m.get_view(c.id) is .Some(v) { value = scalar(c.kind, v).text }
-        else if kind != "O" && c.kind == "BOOLEAN" { value = .Some("0") }
-        if value.is_some() { count += 1 }
-        w.values.push(value)
+    if w.keys.len() > 12 {
+        for i in 1..w.keys.len() {
+            if row_text(cols, kind, m, i).is_some() { count += 1 }
+        }
     }
+    if w.mask != 0 { w.out.push(",") }
     let mask = bucket_mask(count)
     if mask != w.mask {
         sort_keys(mut w.keys, mask)
         w.mask = mask
     }
-    if w.out.len() > 1 { w.out.push(",") }
     w.out.push("{")
     let first = true
     for k in w.keys {
-        let .Some(s) = w.values[k.index] else { continue }
+        let .Some(s) = row_text(cols, kind, m, k.index) else { continue }
         if !first { w.out.push(",") }
         first = false
         w.out.push(k.key)
@@ -213,33 +222,52 @@ priv fn RowWriter.append(mut w: RowWriter, cols: Vec<Field>, kind: str, m: Map<s
     w.out.push("}")
 }
 
+// The root and dataset have at most three keys. Java's 16-bucket order
+// is fixed for these keys regardless of which optional members are present.
 priv fn write_json(doc: Document) -> str {
-    let root = Object {}
-    root.string("version", doc.version)
-    root.array("Parameters", json_fields(doc.parameters,"parameter"))
-    let datasets = Vec.new<str>()
-    for d in doc.datasets {
-        let obj = Object {}
-        obj.string("id", d.id)
-        let info = Object {}
-        info.array("ConstColumn", json_fields(d.constants,"constant"))
-        info.array("Column", json_fields(d.columns,"column"))
-        if !info.entries.is_empty() { obj.put("ColumnInfo", Object.render(move info)) }
-        if !d.rows.is_empty() {
-            let rows = RowWriter {}
-            rows.key("_RowType_")
-            for c in d.columns { rows.key(c.id) }
-            for r in d.rows {
-                rows.append(d.columns, r.kind, r.values)
-                if r.original is .Some(old) { rows.append(d.columns, "O", old) }
+    let out = std.text.with_capacity(row_hint(doc))
+    out.push("{")
+    if !doc.datasets.is_empty() {
+        out.push("\"Datasets\":[")
+        for i in 0..doc.datasets.len() {
+            if i != 0 { out.push(",") }
+            let d = doc.datasets[i]
+            out.push("{")
+            let info = Object {}
+            info.array("ConstColumn", json_fields(d.constants,"constant"))
+            info.array("Column", json_fields(d.columns,"column"))
+            if !info.entries.is_empty() {
+                out.push("\"ColumnInfo\":")
+                out.push(Object.render(move info))
+                out.push(",")
             }
-            rows.out.push("]")
-            obj.put("Rows", rows.out)
+            out.push("\"id\":")
+            push_json(mut out, d.id)
+            if !d.rows.is_empty() {
+                out.push(",\"Rows\":[")
+                let rows = RowWriter { out }
+                rows.key("_RowType_")
+                for c in d.columns { rows.key(c.id) }
+                for r in d.rows {
+                    rows.append(d.columns, r.kind, r.values)
+                    if r.original is .Some(old) { rows.append(d.columns, "O", old) }
+                }
+                out = rows.out
+                out.push("]")
+            }
+            out.push("}")
         }
-        datasets.push(Object.render(move obj))
+        out.push("],")
     }
-    root.array("Datasets", datasets)
-    Object.render(move root)
+    if !doc.parameters.is_empty() {
+        out.push("\"Parameters\":[")
+        out.push(join(json_fields(doc.parameters, "parameter")))
+        out.push("],")
+    }
+    out.push("\"version\":")
+    push_json(mut out, doc.version)
+    out.push("}")
+    out
 }
 
 test "sparse JSON rows can cross the Java hash table resize threshold" {

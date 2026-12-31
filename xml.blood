@@ -1,36 +1,60 @@
 namespace xapi_blood
 
 priv struct Element {
-    name: str, attrs: Map<str, str> = Map.new<str, str>(), text: str = "", children: Vec<Element> = []
+    name: str, id: str = "", kind: str = "", size: str = "", value: Option<str> = .None,
+    text: str = "", children: Vec<Element> = []
 }
 
-priv fn attr(e: Element, key: str) -> str { e.attrs.get(key) ?? "" }
 priv fn xml_id(e: Element) -> str fails { Invalid } {
-    let s = attr(e,"id")
-    if s.is_empty() { fail Invalid {} }
-    s
+    if e.id.is_empty() { fail Invalid {} }
+    e.id.clone()
 }
 
-priv fn element(events: Vec<str>, mut i: u64, collect: bool) -> Element fails { Invalid } {
-    if i >= events.len() { fail Invalid {} }
-    let node = Element { name: events[i].clone() }
-    i += 1
-    while i+1<events.len() && !events[i].is_empty() {
-        node.attrs.insert(events[i].clone(), events[i+1].clone())
-        i += 2
-    }
-    i += 1
+// Expat emits NUL-delimited UTF-8 tokens. Keep only attributes used by the driver.
+priv fn xml_token(events: str, mut i: u64) -> view str fails { Invalid } {
+    let start = i
+    let .Ok(end) = try events.find_from("\x00", start) else { fail Invalid {} }
+    i = end+1
+    events[start..end]
+}
+
+priv fn xml_header(events: str, mut i: u64, move name: str) -> Element fails { Invalid } {
+    let node = Element { name: move name }
+    if node.name == "Row" { node.kind = "normal" }
     while i<events.len() {
-        if events[i] == "/" {
-            i += 1
-            return node
+        let key = xml_token(events, mut i)?
+        if key.is_empty() { break }
+        let v = xml_token(events, mut i)?
+        match key {
+            "id" => { node.id = v.to_owned() },
+            "type" => { node.kind = v.to_owned() },
+            "size" => { node.size = v.to_owned() },
+            "value" => { node.value = .Some(v.to_owned()) },
+            _ => {}
         }
-        if events[i] == "#" && i+1<events.len() {
-            node.text.push(events[i+1])
-            i += 2
+    }
+    node
+}
+
+priv fn xml_next(events: str, mut i: u64) -> view str fails { Invalid } {
+    while i<events.len() {
+        let token = xml_token(events, mut i)?
+        if token != "#" { return token }
+        let _ = xml_token(events, mut i)?
+    }
+    fail Invalid {}
+}
+
+priv fn element(events: str, mut i: u64, move name: str, collect: bool) -> Element fails { Invalid } {
+    let node = xml_header(events, mut i, move name)?
+    while i<events.len() {
+        let token = xml_token(events, mut i)?
+        if token == "/" { return node }
+        if token == "#" {
+            node.text.push(xml_token(events, mut i)?)
         } else {
             let flatten = collect || node.name == "Col" || node.name == "Parameter"
-            let child = element(events, mut i, flatten)?
+            let child = element(events, mut i, token.to_owned(), flatten)?
             if flatten { node.text.push(child.text) }
             if node.name == "Rows" && child.name == "OrgRow" { fail Invalid {} }
             node.children.push(child)
@@ -39,56 +63,82 @@ priv fn element(events: Vec<str>, mut i: u64, collect: bool) -> Element fails { 
     fail Invalid {}
 }
 
-priv fn xml_cells(e: Element, types: Map<str, str>, mut m: Map<str, Cell>) -> bool needs { Native } fails { Invalid } {
+priv fn xml_cell(move col: Element, types: Map<str, str>, mut m: Map<str, Cell>) -> bool needs { Native } fails { Invalid } {
+    if col.id.is_empty() { fail Invalid {} }
+    let .Some(t) = types.get_view(col.id) else { fail Invalid {} }
+    let v = if t == "STRING" { Cell { text: .Some(col.text) } } else { convert(col.text, t, false) }
+    let present = v.text.is_some()
+    m.insert(col.id, v)
+    present
+}
+
+priv fn xml_cells(move e: Element, types: Map<str, str>, mut m: Map<str, Cell>) -> bool needs { Native } fails { Invalid } {
     let any = false
-    for col in e.children {
-        if col.name != "Col" { continue }
-        let id = xml_id(col)?
-        let .Some(t) = types.lookup(id) else { fail Invalid {} }
-        let v = convert(col.text, t, false)
-        if v.text.is_some() { any = true }
-        m.insert(id, v)
+    for col in move e.children {
+        if col.name == "Col" && xml_cell(move col, types, mut m)? { any = true }
     }
     any
 }
 
-priv fn xml_dataset(e: Element, mut budget: u64) -> Dataset needs { Native } fails { Invalid } {
+priv fn xml_dataset(events: str, mut i: u64, mut budget: u64) -> Dataset needs { Native } fails { Invalid } {
+    let e = xml_header(events, mut i, "Dataset")?
     let d = Dataset { id: xml_id(e)? }
     let types = Map.new<str, str>()
     let defaults = Map.new<str, Cell>()
     let info = false
-    for group in e.children {
-        if group.name == "ColumnInfo" {
+    while true {
+        let name = xml_next(events, mut i)?
+        if name == "/" { break }
+        if name != "Rows" {
+            let group = element(events, mut i, name.to_owned(), false)?
+            if group.name != "ColumnInfo" { continue }
             info = true
             for col in group.children {
                 if col.name != "Column" && col.name != "ConstColumn" { continue }
-                let t = upper(attr(col,"type"))
-                let c = Field { id: xml_id(col)?, kind: normalized(t,"UNDEFINED"), size: attr(col,"size"), index: d.columns.len()+d.constants.len() }
+                let t = upper(col.kind)
+                let c = Field { id: xml_id(col)?, kind: normalized(t,"UNDEFINED"), size: col.size.clone(), index: d.columns.len()+d.constants.len() }
                 let constant = col.name == "ConstColumn"
                 if constant {
-                    if col.attrs.contains("value") { c.cell = convert(attr(col,"value"), t, false) }
+                    if col.value is .Some(v) { c.cell = convert(v, t, false) }
                     else if t == "BLOB" { fail Invalid {} }
                 }
                 types.insert(c.id.clone(), t.clone())
                 defaults.insert(c.id.clone(), c.cell.clone())
                 if constant { d.constants.push(c) } else { d.columns.push(c) }
             }
-        } else if group.name == "Rows" {
-            for row in group.children {
-                if row.name != "Row" { continue }
+        } else {
+            let _ = xml_header(events, mut i, "Rows")?
+            while true {
+                let child = xml_next(events, mut i)?
+                if child == "/" { break }
+                if child == "OrgRow" { fail Invalid {} }
+                if child != "Row" {
+                    let _ = element(events, mut i, child.to_owned(), false)?
+                    continue
+                }
+                let row = xml_header(events, mut i, "Row")?
                 fill(mut budget, d)?
-                let k = match lower(row.attrs.get("type") ?? "normal") {
+                let k = match lower(row.kind) {
                     "normal" | "n" => "N", "insert" | "i" => "I", "delete" | "d" => "D", "update" | "u" => "U",
                     _ => { fail Invalid {} }
                 }
                 let r = Row { kind: k, values: defaults.clone() }
-                let _ = xml_cells(row, types, mut r.values)?
-                for org in row.children {
-                    if org.name == "Org_Row" { let _ = xml_cells(org, types, mut r.values)? }
-                    if org.name == "OrgRow" {
+                // Org_Row overrides direct cells even when it precedes them.
+                let originals = Vec.new<Element>()
+                while true {
+                    let tag = xml_next(events, mut i)?
+                    if tag == "/" { break }
+                    let col = element(events, mut i, tag.to_owned(), false)?
+                    if tag == "Col" {
+                        let _ = xml_cell(move col, types, mut r.values)?
+                    } else if tag == "Org_Row" || tag == "OrgRow" { originals.push(col) }
+                }
+                for org in move originals {
+                    if org.name == "Org_Row" { let _ = xml_cells(move org, types, mut r.values)? }
+                    else {
                         fill(mut budget, d)?
                         let old = defaults.clone()
-                        if xml_cells(org, types, mut old)? && r.kind == "U" { r.original = .Some(old) }
+                        if xml_cells(move org, types, mut old)? && r.kind == "U" { r.original = .Some(old) }
                         else { r.original = .None }
                     }
                 }
@@ -104,23 +154,33 @@ priv fn read_xml(data: [u8]) -> Document needs { Native } fails { Invalid } {
     let dst = Vec.filled<u8>(data.len()*4+64, 0)
     let n = Native.xml(data, mut dst)
     if n == 0 { fail Invalid {} }
-    let .Ok(s) = try std.text.from_utf8_slice(dst[0..n]) else { fail Invalid {} }
-    let events = s.split("\x00")
+    dst.resize_u8(n, 0)
+    let .Ok(s) = try Vec.into_str(move dst) else { fail Invalid {} }
     let pos: u64 = 0
-    let root = element(events, mut pos, false)?
-    if root.name != "Root" { fail Invalid {} }
+    if xml_token(s, mut pos)? != "Root" { fail Invalid {} }
+    let _ = xml_header(s, mut pos, "Root")?
     let doc = Document {}
     let budget: u64 = 2000000
-    for e in root.children {
-        if e.name == "Parameters" {
-            for p in e.children {
-                if p.name != "Parameter" { continue }
-                let t = normalized(attr(p,"type"),"STRING")
-                doc.parameters.push(Field { id: xml_id(p)?, cell: typed(val(p.text), t, t == "BLOB"), kind: t })
+    let wrapped = false
+    while true {
+        let tag = xml_next(s, mut pos)?
+        if tag == "/" {
+            if !wrapped { break }
+            wrapped = false
+        } else if tag == "Dataset" {
+            doc.datasets.push(xml_dataset(s, mut pos, mut budget)?)
+        } else if !wrapped && tag == "Datasets" {
+            let _ = xml_header(s, mut pos, "Datasets")?
+            wrapped = true
+        } else {
+            let e = element(s, mut pos, tag.to_owned(), false)?
+            if !wrapped && tag == "Parameters" {
+                for p in e.children {
+                    if p.name != "Parameter" { continue }
+                    let t = normalized(p.kind,"STRING")
+                    doc.parameters.push(Field { id: xml_id(p)?, cell: typed(val(p.text), t, t == "BLOB"), kind: t })
+                }
             }
-        } else if e.name == "Dataset" { doc.datasets.push(xml_dataset(e, mut budget)?) }
-        else if e.name == "Datasets" {
-            for d in e.children { if d.name == "Dataset" { doc.datasets.push(xml_dataset(d, mut budget)?) } }
         }
     }
     doc
@@ -133,7 +193,8 @@ priv fn push_xml(mut out: str, s: str, xp: bool) fails { Invalid } {
         if n > 62 { continue }
         let entity = match n {
             38 => "&amp;", 60 => "&lt;", 62 => "&gt;", 34 => "&quot;", 39 => "&apos;",
-            _ if xp && n <= 32 => "&#$n;",
+            32 if xp => "&#32;",
+            _ if xp && n < 32 => "&#$n;",
             _ if n < 32 && n != 9 && n != 10 && n != 13 => { fail Invalid {} },
             _ => { continue }
         }
@@ -182,7 +243,8 @@ priv fn write_cols(mut out: str, cols: Vec<Field>, tags: Vec<str>, m: Map<str, C
 }
 
 priv fn write_xml(doc: Document, xp: bool) -> str fails { Invalid } {
-    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    let out = std.text.with_capacity(256 + row_hint(doc))
+    out.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
     out.push(if xp { "<Root xmlns=\"http://www.tobesoft.com/platform/dataset\" ver=\"5000\">\n" }
         else { "<Root xmlns=\"http://www.nexacroplatform.com/platform/dataset\">\n" })
     if doc.parameters.is_empty() { out.push("\t<Parameters/>\n") }
@@ -190,7 +252,7 @@ priv fn write_xml(doc: Document, xp: bool) -> str fails { Invalid } {
         out.push("\t<Parameters>\n")
         for p in doc.parameters {
             out.push("\t\t<Parameter id=\"${escape(p.id,xp)?}\" type=\"${wire(p.kind)}\"")
-            if scalar(p.kind, p.cell).text is .Some(s) {
+            if scalar(p.kind, p.cell) is .Some(s) {
                 out.push("${encryption(p.kind)}>${escape(s,xp)?}</Parameter>\n")
             } else { out.push("/>\n") }
         }

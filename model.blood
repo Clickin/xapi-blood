@@ -22,6 +22,12 @@ pub struct Document {
     parameters: Vec<Field> = [], datasets: Vec<Dataset> = [], version: str = "1.0"
 }
 
+// Bound preallocation even for very large or sparse documents.
+priv fn row_hint(doc: Document) -> u64 {
+    if doc.datasets.is_empty() { return 0 }
+    std.num.min(doc.datasets[0].rows.len(), 32768u64)*32
+}
+
 priv fn val(s: str) -> Cell { Cell { text: .Some(s.clone()) } }
 priv fn get(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
 priv fn txt(v: std.json.Value, key: str) -> str { get(v, key).as_str() ?? "" }
@@ -85,15 +91,15 @@ priv fn size(c: Field, ssv: bool) -> str {
     }
 }
 
-priv fn scalar(t: str, v: Cell) -> Cell {
-    if t == "BOOLEAN" && (v.text ?? "").is_empty() { return val("0") }
-    let .Some(s) = v.text else { return Cell {} }
-    if !s.is_empty() { return v.clone() }
+priv fn scalar(t: str, v: Cell) -> Option<view str> from { v } {
+    if t == "BOOLEAN" && (v.text ?? "").is_empty() { return .Some("0") }
+    let .Some(s) = v.text else { return .None }
+    if !s.is_empty() { return .Some(s) }
     match t {
-        "STRING" | "CHAR" | "BLOB" | "FILE" => val(""),
-        "SHORT" | "USHORT" | "INT" | "UINT" | "LONG" | "ULONG" => val("0"),
-        "FLOAT" | "DOUBLE" => val("0.0"),
-        _ => Cell {}
+        "STRING" | "CHAR" | "BLOB" | "FILE" => .Some(""),
+        "SHORT" | "USHORT" | "INT" | "UINT" | "LONG" | "ULONG" => .Some("0"),
+        "FLOAT" | "DOUBLE" => .Some("0.0"),
+        _ => .None
     }
 }
 
